@@ -123,9 +123,9 @@ public namespace ZipDataProvider {
         }
     }
 
-    #! Check if a name matches a glob pattern (using Util::glob_to_regex())
+    #! Check if a name matches a glob pattern (using Util::filename_glob_to_regex())
     public bool sub glob_match(string pattern, string name) {
-        return regex(name, glob_to_regex(pattern));
+        return regex(name, filename_glob_to_regex(pattern));
     }
 
     #! Filter a list of entry info hashes by include/exclude patterns and regex
@@ -147,11 +147,11 @@ public namespace ZipDataProvider {
         # Pre-compile glob patterns to regex for performance
         *list<string> include_regexes;
         if (include_patterns) {
-            include_regexes = map glob_to_regex($1), include_patterns;
+            include_regexes = map filename_glob_to_regex($1), include_patterns;
         }
         *list<string> exclude_regexes;
         if (exclude_patterns) {
-            exclude_regexes = map glob_to_regex($1), exclude_patterns;
+            exclude_regexes = map filename_glob_to_regex($1), exclude_patterns;
         }
 
         list<hash<ZipEntryInfo>> result = ();
