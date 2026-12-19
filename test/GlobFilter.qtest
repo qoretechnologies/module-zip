@@ -1,0 +1,442 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*  GlobFilter.qtest Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires Util >= 3.2
+%requires FsUtil
+%requires DataProvider
+%requires zip
+%requires ZipDataProvider
+
+%exec-class GlobFilterTest
+
+public class GlobFilterTest inherits QUnit::Test {
+    private {
+        TmpDir tmpDir;
+        *string qzipPath;
+        string qoreBin;
+    }
+
+    constructor() : Test("GlobFilterTest", "1.0") {
+        string local_qzip = get_script_dir() + "/../bin/qzip";
+        if (is_file(local_qzip)) {
+            qzipPath = realpath(local_qzip);
+        } else if (ENV.QZIP_BIN && is_file(ENV.QZIP_BIN)) {
+            qzipPath = realpath(ENV.QZIP_BIN);
+        } else if (is_file("/usr/bin/qzip")) {
+            qzipPath = "/usr/bin/qzip";
+        } else if (is_file("/usr/local/bin/qzip")) {
+            qzipPath = "/usr/local/bin/qzip";
+        }
+        qoreBin = ENV.QORE_BIN ?? ENV.QORE_BINARY ?? QORE_ARGV[0] ?? "qore";
+
+        addTestCase("glob_match whole-name, suffix, punctuation, brackets, nested paths", \testGlobMatch());
+        addTestCase("filter_entries include/exclude globs and explicit regexes", \testFilterEntries());
+        addTestCase("DataProvider actions whole-name glob and explicit regex filtering", \testDataProviderActions());
+        addTestCase("qzip CLI include/exclude globs and explicit regexes", \testQzipCli());
+
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        tmpDir = new TmpDir("zip-glob-filter-");
+    }
+
+    globalTearDown() {
+        delete tmpDir;
+    }
+
+    private static string shQuote(string s) {
+        return "'" + replace(s, "'", "'\\''") + "'";
+    }
+
+    private binary createGlobTestArchive() {
+        ZipFile z();
+        list<string> names = (
+            "a.txt",
+            "a.txt.bak",
+            "prefix_a.txt",
+            "x.csv",
+            "x.csv.done",
+            "x.csv.part",
+            "xcsv",
+            "X.CSV",
+            "keep.tmp.txt",
+            "drop.tmp",
+            "a+b.csv",
+            "aab.csv",
+            "a(1).csv",
+            "a1.csv",
+            "a2.csv",
+            "a^.csv",
+            "a|b.csv",
+            "a$b^c{2}.csv",
+            "a$b^cc.csv",
+            "7digit.csv",
+            "open[.csv",
+            "sub/a.txt",
+            "sub/a.txt.bak",
+            "sub/deep/a.txt",
+            "other/sub/a.txt",
+            "sub/a+b(1).csv",
+            "sub/aab1.csv",
+            "sub/a1.csv",
+            "sub/a2.csv",
+            "sub/open[.csv",
+        );
+        foreach string n in (names) {
+            z.addText(n, "content:" + n);
+        }
+        return z.toData();
+    }
+
+    testGlobMatch() {
+        # Positive and negative controls against Util::filename_glob_to_regex()
+        list<list<auto>> cases = (
+            # Empty glob matches only empty string (old unanchored glob_to_regex("") matched everything)
+            ("", "", True),
+            ("", "a.txt", False),
+
+            # Suffix false positives (anchored at end, including trailing newline)
+            ("*.txt", "a.txt", True),
+            ("*.txt", "a.txt.bak", False),
+            ("*.txt", "a.txt\n", False),
+            ("*.csv", "x.csv", True),
+            ("*.csv", "x.csv.done", False),
+            ("*.csv", "x.csv.part", False),
+            ("*.csv", "xcsv", False),
+            ("*.csv", "X.CSV", False),
+
+            # Prefix and whole-name anchoring
+            ("a.txt", "a.txt", True),
+            ("a.txt", "prefix_a.txt", False),
+            ("a.txt", "a.txt.bak", False),
+            ("a?.csv", "a1.csv", True),
+            ("a?.csv", "xa1.csv", False),
+            ("a?.csv", "a1.csv.bak", False),
+
+            # Literal regex punctuation
+            ("a+b.csv", "a+b.csv", True),
+            ("a+b.csv", "aab.csv", False),
+            ("a+b.csv", "a+b.csv.bak", False),
+            ("a(1).csv", "a(1).csv", True),
+            ("a(1).csv", "a1.csv", False),
+            ("a(1).csv", "a(1).csv.done", False),
+            ("a|b.csv", "a|b.csv", True),
+            ("a|b.csv", "a.csv.done", False),
+            ("a|b.csv", "b.csv", False),
+            ("a$b^c{2}.csv", "a$b^c{2}.csv", True),
+            ("a$b^c{2}.csv", "a$b^cc.csv", False),
+            ("a\\b.csv", "a\\b.csv", True),
+            ("a\\b.csv", "a\\b.csv.bak", False),
+            ("x.csv", "xXcsv", False),
+
+            # Bracket classes (matching Util::filename_glob_to_regex / #9343)
+            ("a[12].csv", "a1.csv", True),
+            ("a[12].csv", "a2.csv", True),
+            ("a[12].csv", "a3.csv", False),
+            ("a[12].csv", "a1.csv.bak", False),
+            ("a[!2].csv", "a1.csv", True),
+            ("a[!2].csv", "a2.csv", False),
+            ("a[!2].csv", "a1.csv.bak", False),
+            ("a[^2].csv", "a^.csv", True),
+            ("a[^2].csv", "a2.csv", True),
+            ("a[^2].csv", "a1.csv", False),
+            ("[[:digit:]]*.csv", "7digit.csv", True),
+            ("[[:digit:]]*.csv", "7digit.csv.bak", False),
+            ("[[:digit:]]*.csv", "x7digit.csv", False),
+            ("open[.csv", "open[.csv", True),
+            ("open[.csv", "open[.csv.bak", False),
+            ("[z-a].csv", "a.csv", False),
+
+            # Nested paths and embedded newlines
+            ("*.txt", "sub/a.txt", True),
+            ("*.txt", "sub/deep/a.txt", True),
+            ("*.txt", "sub/a.txt.bak", False),
+            ("sub/*.txt", "sub/a.txt", True),
+            ("sub/*.txt", "sub/deep/a.txt", True),
+            ("sub/*.txt", "other/sub/a.txt", False),
+            ("sub/*.txt", "sub/a.txt.bak", False),
+            ("sub/a+b(1).csv", "sub/a+b(1).csv", True),
+            ("sub/a+b(1).csv", "other/sub/a+b(1).csv", False),
+            ("sub/a+b(1).csv", "sub/aab1.csv", False),
+            ("*.txt", "a\nb.txt", True),
+        );
+
+        foreach list<auto> row in (cases) {
+            string pat = row[0];
+            string name = row[1];
+            bool expected = row[2];
+            # Verify parity with Util::filename_glob_to_regex()
+            assertEq(expected, regex(name, Util::filename_glob_to_regex(pat)),
+                sprintf("Util::filename_glob_to_regex(%y) vs %y", pat, name));
+            assertEq(expected, ZipDataProvider::glob_match(pat, name),
+                sprintf("glob_match(%y, %y)", pat, name));
+        }
+    }
+
+    testFilterEntries() {
+        binary data = createGlobTestArchive();
+        ZipFile z(data);
+        list<hash<ZipEntryInfo>> all = z.entries();
+        z.close();
+
+        # Assert test fixture preconditions
+        list<string> all_names = map $1.name, all;
+        assertTrue(inlist("a.txt", all_names), "precondition: a.txt present");
+        assertTrue(inlist("a.txt.bak", all_names), "precondition: a.txt.bak present");
+        assertTrue(inlist("sub/a.txt", all_names), "precondition: sub/a.txt present");
+        assertTrue(inlist("sub/a.txt.bak", all_names), "precondition: sub/a.txt.bak present");
+        assertTrue(inlist("other/sub/a.txt", all_names), "precondition: other/sub/a.txt present");
+        assertTrue(inlist("keep.tmp.txt", all_names), "precondition: keep.tmp.txt present");
+        assertTrue(inlist("drop.tmp", all_names), "precondition: drop.tmp present");
+
+        # Empty glob matches no archive entries
+        assertEq((), map $1.name, ZipDataProvider::filter_entries(all, ("",)),
+            "include_patterns empty string matches nothing");
+
+        # Suffix anchoring on include_patterns
+        {
+            list<string> got = sort(map $1.name, ZipDataProvider::filter_entries(all, ("*.txt",)));
+            assertEq(("a.txt", "keep.tmp.txt", "other/sub/a.txt", "prefix_a.txt", "sub/a.txt", "sub/deep/a.txt"),
+                got, "include_patterns *.txt excludes *.txt.bak");
+        }
+
+        # Suffix anchoring on exclude_patterns: *.tmp must not exclude keep.tmp.txt
+        {
+            list<string> got = map $1.name, ZipDataProvider::filter_entries(all, ("*.txt", "*.tmp"), ("*.tmp",));
+            assertTrue(inlist("keep.tmp.txt", got), "exclude_patterns *.tmp keeps keep.tmp.txt");
+            assertFalse(inlist("drop.tmp", got), "exclude_patterns *.tmp drops drop.tmp");
+            assertFalse(inlist("a.txt.bak", got), "include_patterns *.txt excludes a.txt.bak");
+        }
+
+        # Nested path anchoring
+        {
+            list<string> got = sort(map $1.name, ZipDataProvider::filter_entries(all, ("sub/*.txt",)));
+            assertEq(("sub/a.txt", "sub/deep/a.txt"), got,
+                "include_patterns sub/*.txt excludes other/sub/a.txt and sub/a.txt.bak");
+        }
+
+        # Literal punctuation and brackets
+        {
+            assertEq(("a+b.csv",), sort(map $1.name, ZipDataProvider::filter_entries(all, ("a+b.csv",))),
+                "include_patterns literal +");
+            assertEq(("a(1).csv",), sort(map $1.name, ZipDataProvider::filter_entries(all, ("a(1).csv",))),
+                "include_patterns literal parentheses");
+            assertEq(("a|b.csv",), sort(map $1.name, ZipDataProvider::filter_entries(all, ("a|b.csv",))),
+                "include_patterns literal pipe");
+            assertEq(("a$b^c{2}.csv",), sort(map $1.name, ZipDataProvider::filter_entries(all, ("a$b^c{2}.csv",))),
+                "include_patterns literal $, ^, {}");
+            assertEq(("sub/a+b(1).csv",), sort(map $1.name, ZipDataProvider::filter_entries(all, ("sub/a+b(1).csv",))),
+                "include_patterns nested literal punctuation");
+            assertEq(("a1.csv", "a^.csv"), sort(map $1.name, ZipDataProvider::filter_entries(all, ("a[!2].csv",))),
+                "include_patterns negated bracket [!2]");
+            assertEq(("a2.csv", "a^.csv"), sort(map $1.name, ZipDataProvider::filter_entries(all, ("a[^2].csv",))),
+                "include_patterns literal caret [^2]");
+            assertEq(("7digit.csv",), sort(map $1.name, ZipDataProvider::filter_entries(all, ("[[:digit:]]*.csv",))),
+                "include_patterns POSIX class");
+            assertEq(("open[.csv",), sort(map $1.name, ZipDataProvider::filter_entries(all, ("open[.csv",))),
+                "include_patterns unmatched [");
+            assertEq(("sub/open[.csv",), sort(map $1.name, ZipDataProvider::filter_entries(all, ("sub/open[.csv",))),
+                "include_patterns nested unmatched [");
+        }
+
+        # Explicit regex compatibility: unanchored regex still matches substring; anchored regex matches exact
+        {
+            list<string> got = sort(map $1.name, ZipDataProvider::filter_entries(all, NOTHING, NOTHING, "\\.txt"));
+            assertTrue(inlist("a.txt", got), "explicit include_regex unanchored matches a.txt");
+            assertTrue(inlist("a.txt.bak", got), "explicit include_regex unanchored still matches a.txt.bak");
+            assertTrue(inlist("sub/a.txt.bak", got), "explicit include_regex unanchored still matches sub/a.txt.bak");
+
+            list<string> got2 = sort(map $1.name, ZipDataProvider::filter_entries(all, NOTHING, NOTHING,
+                "^sub/a[12]\\.csv$"));
+            assertEq(("sub/a1.csv", "sub/a2.csv"), got2, "explicit anchored include_regex");
+
+            list<string> got3 = sort(map $1.name, ZipDataProvider::filter_entries(all, NOTHING, NOTHING,
+                "\\.txt", "\\.bak"));
+            assertTrue(inlist("a.txt", got3), "explicit exclude_regex keeps a.txt");
+            assertFalse(inlist("a.txt.bak", got3), "explicit exclude_regex drops a.txt.bak");
+            assertFalse(inlist("sub/a.txt.bak", got3), "explicit exclude_regex drops sub/a.txt.bak");
+        }
+    }
+
+    testDataProviderActions() {
+        ZipDataProvider factory();
+        binary data = createGlobTestArchive();
+
+        # 1. archive/list
+        {
+            AbstractDataProvider dp = factory.getChildProviderEx("archive").getChildProviderEx("list");
+            hash<auto> resp = dp.doRequest({
+                "data": data,
+                "include_patterns": ("sub/*.txt",),
+            });
+            assertEq(("sub/a.txt", "sub/deep/a.txt"), sort(map $1.name, resp.entries),
+                "archive/list include_patterns sub/*.txt");
+
+            hash<auto> resp_re = dp.doRequest({
+                "data": data,
+                "include_regex": "a\\.txt",
+            });
+            list<string> re_names = sort(map $1.name, resp_re.entries);
+            assertTrue(inlist("a.txt.bak", re_names), "archive/list explicit include_regex stays unanchored");
+            assertTrue(inlist("other/sub/a.txt", re_names), "archive/list explicit include_regex matches nested");
+        }
+
+        # 2. archive/extract
+        {
+            string outDir = tmpDir.path + "/extract_glob";
+            mkdir(outDir);
+            AbstractDataProvider dp = factory.getChildProviderEx("archive").getChildProviderEx("extract");
+            hash<auto> resp = dp.doRequest({
+                "data": data,
+                "destination": outDir,
+                "include_patterns": ("*.txt", "*.tmp", "sub/a+b(1).csv"),
+                "exclude_patterns": ("*.tmp",),
+            });
+            assertEq(True, resp.success, "archive/extract success");
+            assertEq(True, is_file(outDir + "/a.txt"), "archive/extract a.txt");
+            assertEq(True, is_file(outDir + "/keep.tmp.txt"), "archive/extract keep.tmp.txt not excluded by *.tmp");
+            assertEq(False, is_file(outDir + "/drop.tmp"), "archive/extract drop.tmp excluded by *.tmp");
+            assertEq(True, is_file(outDir + "/sub/a.txt"), "archive/extract sub/a.txt");
+            assertEq(True, is_file(outDir + "/sub/a+b(1).csv"), "archive/extract literal punctuation");
+            assertEq(False, is_file(outDir + "/a.txt.bak"), "archive/extract excludes a.txt.bak");
+            assertEq(False, is_file(outDir + "/sub/a.txt.bak"), "archive/extract excludes sub/a.txt.bak");
+            assertEq(False, is_file(outDir + "/sub/aab1.csv"), "archive/extract excludes sub/aab1.csv");
+        }
+
+        # 3. archive/info
+        {
+            AbstractDataProvider dp = factory.getChildProviderEx("archive").getChildProviderEx("info");
+            hash<auto> resp = dp.doRequest({
+                "data": data,
+                "include_patterns": ("sub/*.txt",),
+            });
+            assertEq(2, resp.entry_count, "archive/info sub/*.txt count is 2");
+        }
+
+        # 4. archive/verify
+        {
+            AbstractDataProvider dp = factory.getChildProviderEx("archive").getChildProviderEx("verify");
+            hash<auto> resp = dp.doRequest({
+                "data": data,
+                "include_patterns": ("a+b.csv", "a(1).csv"),
+            });
+            assertEq(True, resp.valid, "archive/verify valid");
+            assertEq(2, resp.verified_count, "archive/verify literal punctuation count is 2");
+        }
+
+        # 5. data/decompress
+        {
+            AbstractDataProvider dp = factory.getChildProviderEx("data").getChildProviderEx("decompress");
+            hash<auto> resp = dp.doRequest({
+                "data": data,
+                "include_patterns": ("sub/a[!2].csv",),
+            });
+            assertEq(("sub/a1.csv",), sort(keys resp.entries), "data/decompress bracket negation");
+        }
+    }
+
+    testQzipCli() {
+        if (!qzipPath || !is_file(qzipPath)) {
+            testSkip("qzip CLI script not found in checkout or system bin");
+        }
+        assertTrue(is_file(qzipPath), sprintf("precondition: qzip exists at %s", qzipPath));
+        string zipPath = tmpDir.path + "/cli-glob.zip";
+        File f();
+        f.open2(zipPath, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(createGlobTestArchive());
+        f.close();
+        assertTrue(is_file(zipPath), "precondition: cli-glob.zip created");
+
+        code runQzip = string sub (string subcmd, list<string> args) {
+            list<string> argv_parts = (shQuote(qoreBin), "-b", shQuote(qzipPath), shQuote(subcmd), "--no-color");
+            argv_parts += map shQuote($1), args;
+            string cmd = argv_parts.join(" ");
+            int rc;
+            string out = backquote(cmd, \rc);
+            assertEq(0, rc, sprintf("qzip %s exited 0 for %y (output: %y)", subcmd, args, out));
+            return out;
+        };
+
+        code runList = list<string> sub (list<string> extra_args) {
+            string out = runQzip("list", extra_args + (zipPath,));
+            list<string> lines = ();
+            foreach string l in (out.split("\n")) {
+                l = trim(l);
+                if (l.val()) {
+                    lines += l;
+                }
+            }
+            return sort(lines);
+        };
+
+        # Glob suffix/prefix/nested anchoring via qzip --include / --exclude
+        assertEq(("sub/a.txt", "sub/deep/a.txt"), runList(("-i", "sub/*.txt")),
+            "qzip list -i sub/*.txt rejects other/sub/a.txt and sub/a.txt.bak");
+        assertEq(("a.txt", "keep.tmp.txt", "other/sub/a.txt", "prefix_a.txt", "sub/a.txt", "sub/deep/a.txt"),
+            runList(("-i", "*.txt", "-i", "*.tmp", "-x", "*.tmp")),
+            "qzip list -i '*.txt' -i '*.tmp' -x '*.tmp' drops drop.tmp, keeps keep.tmp.txt, excludes *.txt.bak");
+        assertEq(("sub/a+b(1).csv",), runList(("-i", "sub/a+b(1).csv")),
+            "qzip list literal punctuation");
+        assertEq(("sub/a1.csv",), runList(("-i", "sub/a[!2].csv")),
+            "qzip list negated bracket");
+        assertEq(("sub/open[.csv",), runList(("-i", "sub/open[.csv")),
+            "qzip list unmatched bracket");
+
+        # Explicit regex via qzip --include-regex / --exclude-regex keeps unanchored semantics
+        list<string> re_got = runList(("-I", "\\.txt"));
+        assertTrue(inlist("a.txt", re_got), "qzip -I '\\.txt' matches a.txt");
+        assertTrue(inlist("a.txt.bak", re_got), "qzip -I '\\.txt' stays unanchored and matches a.txt.bak");
+
+        list<string> re_ex = runList(("-I", "\\.txt", "-X", "\\.bak"));
+        assertTrue(inlist("a.txt", re_ex), "qzip -I '\\.txt' -X '\\.bak' keeps a.txt");
+        assertFalse(inlist("a.txt.bak", re_ex), "qzip -I '\\.txt' -X '\\.bak' excludes a.txt.bak");
+
+        # qzip extract with glob include/exclude (include *.tmp so -x *.tmp non-vacuously drops drop.tmp)
+        string cliOut = tmpDir.path + "/cli_extract";
+        mkdir(cliOut);
+        runQzip("extract", ("-d", cliOut, "-i", "*.txt", "-i", "*.tmp", "-x", "*.tmp", zipPath));
+        assertEq(True, is_file(cliOut + "/a.txt"), "qzip extract a.txt");
+        assertEq(True, is_file(cliOut + "/keep.tmp.txt"), "qzip extract keeps keep.tmp.txt");
+        assertEq(False, is_file(cliOut + "/a.txt.bak"), "qzip extract excludes a.txt.bak");
+        assertEq(False, is_file(cliOut + "/drop.tmp"), "qzip extract excludes drop.tmp");
+
+        # qzip info and verify with glob include (match exact summary lines)
+        string infoOut = runQzip("info", ("-i", "sub/*.txt", zipPath));
+        assertRegex("Entries:\\s+2 files, 0 directories", infoOut, "qzip info -i sub/*.txt reports 2 files");
+
+        string verifyOut = runQzip("verify", ("-i", "sub/a+b(1).csv", zipPath));
+        assertRegex("OK sub/a\\+b\\(1\\)\\.csv", verifyOut, "qzip verify -i sub/a+b(1).csv prints OK line");
+        assertRegex("(?m)^1 verified, 1 passed, 0 failed$", verifyOut,
+            "qzip verify -i sub/a+b(1).csv summary is 1 verified");
+
+        string verifySub = runQzip("verify", ("-i", "sub/*.txt", zipPath));
+        assertRegex("(?m)^2 verified, 2 passed, 0 failed$", verifySub,
+            "qzip verify -i sub/*.txt summary is 2 verified (not 4)");
+    }
+}

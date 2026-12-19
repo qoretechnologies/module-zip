@@ -27,7 +27,7 @@
 %requires DataProvider
 %requires FileLocationHandler
 %requires Mime
-%requires Util
+%requires Util >= 3.2
 %requires zip
 
 %modern
@@ -349,6 +349,13 @@ module ZipDataProvider {
       used if the calling code is restricted from the file system, also when the host created the provider and gave
       it to that code (see @ref zipdp_caller_paths,
       <a href="https://github.com/qoretechnologies/module-zip/issues/7">issue 7</a>)
+    - glob filters (@ref ZipDataProvider::glob_match(), @ref ZipDataProvider::filter_entries(),
+      \c include_patterns, \c exclude_patterns, and \c qzip \c --include / \c --exclude) now use
+      \c Util::filename_glob_to_regex() (requiring \c Util >= 3.2) to match whole entry names with full escaping
+      of regex punctuation and shell bracket classes, instead of unanchored \c Util::glob_to_regex() matching as in
+      earlier pre-3.0 development versions (for example, \c "*.txt" no longer matches \c "a.txt.bak"); explicit
+      regex filters (\c include_regex, \c exclude_regex) keep their existing semantics
+      (<a href="https://github.com/qoretechnologies/qore/issues/9354">qore issue 9354</a>)
 */
 
 public namespace ZipDataProvider {

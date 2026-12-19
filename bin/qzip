@@ -25,7 +25,7 @@
 */
 
 %modern
-%requires Util
+%requires Util >= 3.2
 %requires zip
 
 %exec-class QZip
@@ -974,11 +974,11 @@ class QZip {
         # Pre-compile glob patterns to regex
         *list<string> include_regexes;
         if (include_patterns) {
-            include_regexes = map glob_to_regex($1), include_patterns;
+            include_regexes = map filename_glob_to_regex($1), include_patterns;
         }
         *list<string> exclude_regexes;
         if (exclude_patterns) {
-            exclude_regexes = map glob_to_regex($1), exclude_patterns;
+            exclude_regexes = map filename_glob_to_regex($1), exclude_patterns;
         }
 
         list<hash<ZipEntryInfo>> result = ();

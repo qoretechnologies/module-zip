@@ -6,4 +6,9 @@
 
     @section zip_1_0 zip Module Version 1.0
     - initial release
+    - \c ZipDataProvider and \c qzip glob filters (\c glob_match(), \c filter_entries(), \c include_patterns,
+      \c exclude_patterns, \c --include, \c --exclude) now match whole entry names via
+      \c Util::filename_glob_to_regex() (requires \c Util >= 3.2), changing earlier pre-3.0 unanchored glob
+      matching (for example, \c "*.txt" no longer matches \c "a.txt.bak"); explicit regex filters keep their
+      existing semantics (<a href="https://github.com/qoretechnologies/qore/issues/9354">qore issue 9354</a>)
 */
