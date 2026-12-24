@@ -28,6 +28,7 @@
 #include "ZipInputStream.h"
 #include "ZipOutputStream.h"
 
+#include <algorithm>
 #include <cstring>
 #include <ctime>
 #include <sys/stat.h>
@@ -919,6 +920,9 @@ void QoreZipFile::addUnlocked(const char* name, const BinaryNode* data, const Qo
     int encryption_method;
     parseAddOptions(opts, compression_method, compression_level, entry_password, comment, modified_time,
                      encryption_method, xsink);
+    if (*xsink) {
+        return;
+    }
 
     mz_zip_file file_info;
     memset(&file_info, 0, sizeof(file_info));
@@ -937,7 +941,23 @@ void QoreZipFile::addUnlocked(const char* name, const BinaryNode* data, const Qo
     mz_zip_writer_set_compress_method(writer, compression_method);
     mz_zip_writer_set_compress_level(writer, compression_level);
 
-    int32_t err = mz_zip_writer_add_buffer(writer, (void*)data->getPtr(), (int32_t)data->size(), &file_info);
+    // mz_zip_writer_add_buffer takes a signed 32-bit total length. Keep the
+    // entry size intact and let minizip request a chunk at a time instead.
+    struct Cursor {
+        const char* ptr;
+        size_t remaining;
+    } cursor{static_cast<const char*>(data->getPtr()), data->size()};
+    auto read_chunk = [](void* stream, void* dest, int32_t size) -> int32_t {
+        auto& src = *static_cast<Cursor*>(stream);
+        size_t n = std::min<size_t>(src.remaining, size);
+        if (n) {
+            memcpy(dest, src.ptr, n);
+            src.ptr += n;
+            src.remaining -= n;
+        }
+        return static_cast<int32_t>(n);
+    };
+    int32_t err = mz_zip_writer_add_info(writer, &cursor, read_chunk, &file_info);
     if (err != MZ_OK) {
         xsink->raiseException("ZIP-ERROR", "failed to add entry '%s': error %d", name, err);
     }
@@ -2446,25 +2466,7 @@ QoreObject* QoreZipFile::openOutputStream(const char* name, const QoreHashNode* 
         return nullptr;
     }
 
-    int16_t compression_method, compression_level;
-    std::string entry_password, comment;
-    int64 modified_time;
-    int encryption_method;
-    parseAddOptions(opts, compression_method, compression_level, entry_password, comment, modified_time,
-                     encryption_method, xsink);
-
-    applyEncryption(writer, entry_password, encryption_method, nullptr);
-
-    // Increment active stream count
-    ++active_streams;
-
-    // Create the stream - it will open the entry
-    ReferenceHolder<ZipOutputStream> stream(
-        new ZipOutputStream(this, writer, name, compression_method, compression_level, xsink), xsink);
-    if (*xsink) {
-        --active_streams;
-        return nullptr;
-    }
-
+    // minizip cannot abandon an opened entry. Only touch the writer on explicit close().
+    ReferenceHolder<ZipOutputStream> stream(new ZipOutputStream(this, name, opts), xsink);
     return new QoreObject(QC_ZIPOUTPUTSTREAM, getProgram(), stream.release());
 }

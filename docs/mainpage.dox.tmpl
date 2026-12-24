@@ -13,7 +13,7 @@
     - ZIP64 support for large files (>4GB) and many entries (>65,535)
     - Traditional PKWARE (ZipCrypto) encryption by default for maximum interoperability
     - Optional AES encryption (128/192/256-bit) for strong security
-    - Streaming API for large file operations
+    - Streaming reads and buffered writes with explicit entry close()
     - Data provider module for integration with Qore's data provider framework
 
     To use this module, use \c "%requires zip" in your code.

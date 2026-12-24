@@ -29,7 +29,8 @@
 //! The ZipOutputStream class provides streaming write access to a single entry in a ZIP archive
 /**
     This class implements the @ref OutputStream interface for writing data to a ZIP archive entry.
-    It allows writing large files without loading the entire content into memory.
+    The stream buffers the entry in memory. Dropping it without close() discards the entry.
+    The archive remains open for other entries.
 
     @par Example: Writing an entry with streaming
     @code{.py}
@@ -77,10 +78,12 @@ nothing ZipOutputStream::write(binary data) [flags=NAMED_ARGS] {
 //! Closes the stream and finalizes the entry
 /** This method must be called when done writing to finalize the entry in the archive.
 
-    @throw ZIP-STREAM-ERROR if an error occurs while closing
+    @throw ZIP-ERROR if the entry cannot be added
 
     @note Calling close() multiple times is safe; subsequent calls have no effect.
 */
 nothing ZipOutputStream::close() {
-    zos->closeHelper(xsink);
+    if (!zos->isClosed()) {
+        zos->closeHelper(xsink);
+    }
 }
