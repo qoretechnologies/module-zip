@@ -41,17 +41,8 @@ class QoreZipFile;
 */
 class ZipOutputStream : public OutputStream {
 public:
-    //! Constructor - opens entry for writing
-    /** @param parent the parent ZipFile object
-        @param writer the minizip writer handle
-        @param entry_name the name of the entry being written
-        @param compression_method compression method to use
-        @param compression_level compression level (0-9)
-        @param xsink exception sink
-    */
-    DLLLOCAL ZipOutputStream(QoreZipFile* parent, void* writer, const std::string& entry_name,
-                              int16_t compression_method, int16_t compression_level,
-                              ExceptionSink* xsink);
+    //! Buffers a new entry without opening it in minizip until close()
+    DLLLOCAL ZipOutputStream(QoreZipFile* parent, const char* name, const QoreHashNode* opts);
 
     //! Destructor
     DLLLOCAL virtual ~ZipOutputStream();
@@ -79,11 +70,11 @@ public:
     DLLLOCAL virtual void write(const void* ptr, int64 count, ExceptionSink* xsink) override;
 
 private:
-    QoreZipFile* parent;    //!< parent ZipFile object (not owned, for reference counting)
-    void* writer;           //!< minizip writer handle (not owned)
-    std::string entry_name; //!< name of the entry being written
-    bool entry_open;        //!< true if entry is currently open
-    bool closed;            //!< true if stream has been closed
+    QoreZipFile* parent;
+    std::string entry_name;
+    SimpleRefHolder<BinaryNode> buffer;
+    QoreHashNode* options;
+    bool closed = false;
 };
 
 #endif // _QORE_ZIP_ZIPOUTPUTSTREAM_H

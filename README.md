@@ -16,7 +16,7 @@ a data provider module (`ZipDataProvider`) with 13 actions, and a command-line t
 - **Symlink security**: symlinks blocked by default, validated extraction with `allow_symlinks`
 - **Integrity verification**: CRC32 verification without extraction
 - **Archive recovery**: read corrupted archives via local file header recovery
-- **Streaming API**: `ZipInputStream` / `ZipOutputStream` for large files
+- **Stream API**: `ZipInputStream` reads incrementally. `ZipOutputStream` buffers each entry until `close()`.
 - **Rich metadata**: Unix permissions, symlink targets, encryption method, creator system
 - **ZIP64**: transparent support for archives >4GB and >65,535 entries
 - **Data provider API**: 13 actions with full UI metadata for Qorus integration

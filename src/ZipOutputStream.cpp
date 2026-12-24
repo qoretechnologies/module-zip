@@ -27,61 +27,30 @@
 #include "ZipOutputStream.h"
 #include "QoreZipFile.h"
 
-#include <ctime>
-#include <cstring>
-
-ZipOutputStream::ZipOutputStream(QoreZipFile* p, void* w, const std::string& name,
-                                  int16_t compression_method, int16_t compression_level,
-                                  ExceptionSink* xsink)
-    : parent(p), writer(w), entry_name(name), entry_open(false), closed(false) {
-    // Set compression options
-    mz_zip_writer_set_compress_method(writer, compression_method);
-    mz_zip_writer_set_compress_level(writer, compression_level);
-
-    // Create file info for the entry
-    mz_zip_file file_info;
-    memset(&file_info, 0, sizeof(file_info));
-    file_info.filename = entry_name.c_str();
-    file_info.compression_method = compression_method;
-    file_info.modified_date = time(nullptr);
-
-    // Open the entry for writing
-    int32_t err = mz_zip_writer_entry_open(writer, &file_info);
-    if (err != MZ_OK) {
-        xsink->raiseException("ZIP-STREAM-ERROR", "failed to open entry '%s' for streaming write: error %d",
-                              entry_name.c_str(), err);
-        return;
-    }
-    entry_open = true;
+ZipOutputStream::ZipOutputStream(QoreZipFile* p, const char* name, const QoreHashNode* opts)
+    : parent(p), entry_name(name), buffer(new BinaryNode()),
+      options(opts ? static_cast<QoreHashNode*>(opts->refSelf()) : nullptr) {
+    parent->ref();
+    parent->refStream();
 }
 
 ZipOutputStream::~ZipOutputStream() {
-    if (entry_open && !closed) {
-        // Close the entry if not already closed
-        mz_zip_writer_entry_close(writer);
-        entry_open = false;
+    ExceptionSink xsink;
+    if (options) {
+        options->deref(&xsink);
     }
-    // Decrement the parent's active stream count
-    if (parent) {
+    if (!closed) {
         parent->derefStream();
     }
+    parent->deref(&xsink);
 }
 
 void ZipOutputStream::close(ExceptionSink* xsink) {
-    if (closed) {
-        return;
+    if (!closed) {
+        closed = true;
+        parent->add(entry_name.c_str(), *buffer, options, xsink);
+        parent->derefStream();
     }
-
-    if (entry_open) {
-        int32_t err = mz_zip_writer_entry_close(writer);
-        if (err != MZ_OK) {
-            xsink->raiseException("ZIP-STREAM-ERROR", "error closing entry '%s': error %d",
-                                  entry_name.c_str(), err);
-        }
-        entry_open = false;
-    }
-
-    closed = true;
 }
 
 void ZipOutputStream::write(const void* ptr, int64 count, ExceptionSink* xsink) {
@@ -89,22 +58,10 @@ void ZipOutputStream::write(const void* ptr, int64 count, ExceptionSink* xsink) 
         xsink->raiseException("ZIP-STREAM-ERROR", "stream is closed");
         return;
     }
-
-    if (!entry_open) {
-        xsink->raiseException("ZIP-STREAM-ERROR", "stream is not open");
-        return;
-    }
-
-    if (count <= 0) {
-        return;
-    }
-
-    int32_t bytes_written = mz_zip_writer_entry_write(writer, ptr, static_cast<int32_t>(count));
-    if (bytes_written < 0) {
-        xsink->raiseException("ZIP-STREAM-ERROR", "error writing to entry '%s': error %d",
-                              entry_name.c_str(), bytes_written);
-    } else if (bytes_written != count) {
-        xsink->raiseException("ZIP-STREAM-ERROR", "incomplete write to entry '%s': wrote %d of %lld bytes",
-                              entry_name.c_str(), bytes_written, (long long)count);
+    if (count > 0 && (static_cast<uint64_t>(count) > SIZE_MAX - buffer->size()
+            || buffer->writeTo(buffer->size(), ptr, count))) {
+        closed = true;
+        parent->derefStream();
+        xsink->raiseException("ZIP-STREAM-ERROR", "cannot buffer the entry");
     }
 }

@@ -1,0 +1,64 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# test-platform: macos - native zip output and stream lifetimes
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%requires QUnit
+%requires FsUtil
+%requires zip
+%exec-class WriterTest
+
+class WriterTest inherits QUnit::Test {
+    constructor() : Test("zipWriter", "1.0") {
+        addTestCase("discard unfinished output", \discard());
+        addTestCase("explicit completion", \complete());
+        set_return_value(main());
+    }
+
+    private abandon(ZipFile archive, string name, bool fail) {
+        auto out = archive.openWrite(name);
+        out.write(binary("part"));
+        if (fail) {
+            throw "STOP", "stop";
+        }
+    }
+
+    discard() {
+        TmpDir dir("entry-");
+        string path = dir.path + "/test.zip";
+        ZipFile archive(path, "w");
+        abandon(archive, "dropped", False);
+        try {
+            abandon(archive, "exception", True);
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("STOP", ex.err);
+        }
+        {
+            auto out = archive.openWrite("kept");
+            out.write(binary("o"));
+            out.write(binary("k"));
+            out.close();
+        }
+        archive.close();
+        ZipFile reader(path, "r");
+        assertEq("ok", reader.readText("kept"));
+        assertFalse(reader.hasEntry("dropped"));
+        assertFalse(reader.hasEntry("exception"));
+        reader.close();
+    }
+
+    complete() {
+        TmpDir dir("entry-");
+        string path = dir.path + "/test.zip";
+        ZipFile archive(path, "w");
+        auto out = archive.openWrite("empty", <ZipAddOptions>{"compression_level": 9});
+        out.close();
+        out.close();
+        archive.close();
+        ZipFile reader(path, "r");
+        assertTrue(reader.hasEntry("empty"));
+        assertEq("", reader.readText("empty"));
+        reader.close();
+    }
+}
