@@ -243,6 +243,9 @@ hashdecl Qore::Zip::ZipExtractOptions {
     *string password;
 
     //! If True, overwrite existing files during extraction (default: False)
+    /** An existing file is removed before the entry is written: if the entry cannot be read (for example, for a wrong
+        checksum or password), neither the old nor the new file is there after the call.
+    */
     *bool overwrite;
 
     //! If True, preserve directory paths during extraction (default: True)
@@ -269,12 +272,15 @@ hashdecl Qore::Zip::ZipExtractOptions {
     /** Symlinks in archives are a security risk as they can point outside the
         destination directory. By default, symlink entries are silently skipped
         during extraction. Set to \c True to allow symlink extraction (targets
-        are still validated to stay within the destination directory).
+        are still validated to stay within the destination directory; \c ".." is
+        allowed only at the start of a target). No other entry can have the place
+        of a symlink of the archive, or a place below it.
     */
     *bool allow_symlinks;
 
     //! Optional callback called for each entry being extracted
-    /** The callback receives the entry name as a string argument.
+    /** The callback receives the entry name as a string argument. It is called when all entries have been checked,
+        and before the entry is written; an exception in it ends the extraction.
 
         @par Example:
         @code{.py}
@@ -553,7 +559,23 @@ list<hash<ZipVerifyResult>> ZipFile::verify(*hash<ZipExtractOptions> opts) {
 }
 
 //! Extracts all entries to a destination directory
-/** @param destPath the destination directory path
+/** All entries are checked before the first one is written: if a name, a place or the target of a link is refused, no
+    file or directory is made. Names must be relative paths without \c "..", backslashes and NUL characters. A symbolic
+    link that is in the destination directory already is followed only as a directory, and only if it leads to a
+    directory inside the destination directory; a link in the place of a file is skipped, or replaced with
+    \c overwrite, like a file. When there are several files of the same name in the archive, the first one is extracted
+    and the others are skipped, or with \c overwrite, the last one stays and \c extracted has the path for
+    each of them.
+
+    With \c allow_symlinks, the target of each new link is followed, also through links that are in the destination
+    directory already; an absolute target of such a link counts as inside only by the real path of the destination
+    directory. The links that are there already are not checked themselves, and a new file, directory or link can change
+    where one of them leads.
+
+    Set-user-ID, set-group-ID and sticky bits in the archive are not applied. If there is nothing to extract, for
+    example when the archive has only links and \c allow_symlinks is not set, the destination directory is not made.
+
+    @param destPath the destination directory path
     @param opts optional @ref Qore::Zip::ZipExtractOptions for extraction settings
 
     @return a @ref Qore::Zip::ZipExtractResult hash describing which entries were actually extracted
@@ -561,6 +583,7 @@ list<hash<ZipVerifyResult>> ZipFile::verify(*hash<ZipExtractOptions> opts) {
         is False)
 
     @throw ZIP-ERROR error extracting archive
+    @throw ZIP-SECURITY-ERROR the name, the place or the link target of an entry is refused
     @throw ZIP-PASSWORD-ERROR one or more entries are encrypted but no password was supplied
 */
 hash<ZipExtractResult> ZipFile::extractAll(string destPath, *hash<ZipExtractOptions> opts) [dom=FILESYSTEM] {
@@ -568,14 +591,17 @@ hash<ZipExtractResult> ZipFile::extractAll(string destPath, *hash<ZipExtractOpti
 }
 
 //! Extracts specific entries to a destination directory
-/** @param destPath the destination directory path
+/** The given entries are checked and written as with @ref extractAll(); entries that are not given are not looked at,
+    and names that are not in the archive are ignored.
+
+    @param destPath the destination directory path
     @param entryNames list of entry names to extract
     @param opts optional @ref Qore::Zip::ZipExtractOptions for extraction settings
 
     @return a list of extracted file paths (excluding directories)
 
     @throw ZIP-ERROR error extracting archive
-    @throw ZIP-SECURITY-ERROR path traversal detected
+    @throw ZIP-SECURITY-ERROR the name, the place or the link target of an entry is refused
 
     @par Example:
     @code{.py}
@@ -588,10 +614,16 @@ list<string> ZipFile::extractEntries(string destPath, list<string> entryNames, *
 }
 
 //! Extracts a single entry to a destination path
-/** @param name the name of the entry to extract
+/** Missing directories of the path are made. A file or symbolic link that is in the place of the file already is
+    replaced by a new one; a link is not followed. So the directory must allow files to be made in it, and the owner,
+    access list and other hard links of the old file are not kept. Set-user-ID, set-group-ID and sticky bits in the
+    archive are not applied.
+
+    @param name the name of the entry to extract
     @param destPath the destination file path
 
     @throw ZIP-ERROR error extracting entry or entry not found
+    @throw ZIP-SECURITY-ERROR the name of the entry is refused, or the entry is a symbolic link
 */
 nothing ZipFile::extractEntry(string name, string destPath) [dom=FILESYSTEM] {
     zf->extractEntry(name->c_str(), destPath->c_str(), xsink);

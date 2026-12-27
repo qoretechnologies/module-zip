@@ -38,7 +38,7 @@ QoreNamespace ZipNs("Qore::Zip");
 
 extern "C" DLLEXPORT void zip_qore_module_desc(QoreModuleInfo& mod_info) {
     mod_info.name = "zip";
-    mod_info.version = "1.0.0";
+    mod_info.version = PACKAGE_VERSION;
     mod_info.desc = "Qore ZIP archive module";
     mod_info.author = "Qore Technologies, s.r.o.";
     mod_info.url = "https://github.com/qoretechnologies/module-zip";

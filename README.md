@@ -171,7 +171,12 @@ zip.extractAll("/dest", {"allow_symlinks": True});
 ```
 
 Symlinks with absolute targets or targets that resolve outside the destination directory are
-rejected with `ZIP-SECURITY-ERROR`.
+rejected with `ZIP-SECURITY-ERROR`; `..` is allowed only at the start of a target. No other entry can
+have the place of a symlink of the archive, or a place below it.
+
+All entries are checked before the first one is written, so a refused archive leaves no file or
+directory. Symlinks that are in the destination directory already are followed only as directories,
+and only if they lead to a directory inside it.
 
 ## Data Provider API
 
