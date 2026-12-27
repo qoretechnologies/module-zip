@@ -431,7 +431,9 @@ ZipFile::destructor() {
         @ref ZipInputStream that was not read to its end, or a callback of an extraction that runs; the archive stays
         open in this case
 
-    @note Stream objects that are finished do not have to be destroyed before the archive is closed.
+    @note Stream objects that are finished do not have to be destroyed before the archive is closed. A
+    @ref ZipInputStream that lost its place, because another call used the archive, is not finished until a read() or
+    peek() has raised the exception for it, or the object is destroyed.
 */
 nothing ZipFile::close() {
     zf->close(xsink);
@@ -442,8 +444,9 @@ nothing ZipFile::close() {
 
     @return the archive as binary data
 
-    @throw ZIP-ERROR error getting archive data, archive not in memory mode, or a @ref ZipOutputStream of the archive
-    was not closed
+    @throw ZIP-ERROR error getting archive data, or archive not in memory mode
+    @throw ZIP-ERROR a stream of the archive is not finished, or a callback of an extraction runs; the archive stays open
+        in this case
 */
 binary ZipFile::toData() {
     return zf->toData(xsink);
