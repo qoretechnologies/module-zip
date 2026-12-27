@@ -27,6 +27,8 @@
 #include "ZipOutputStream.h"
 #include "QoreZipFile.h"
 
+#include <qore/ScopeGuard.h>
+
 ZipOutputStream::ZipOutputStream(QoreZipFile* p, const char* name, const QoreHashNode* opts)
     : parent(p), entry_name(name), buffer(new BinaryNode()),
       options(opts ? static_cast<QoreHashNode*>(opts->refSelf()) : nullptr) {
@@ -48,8 +50,9 @@ ZipOutputStream::~ZipOutputStream() {
 void ZipOutputStream::close(ExceptionSink* xsink) {
     if (!closed) {
         closed = true;
+        // The stream is finished in any case, also if the entry cannot be added
+        ON_BLOCK_EXIT_OBJ(*parent, &QoreZipFile::derefStream);
         parent->add(entry_name.c_str(), *buffer, options, xsink);
-        parent->derefStream();
     }
 }
 

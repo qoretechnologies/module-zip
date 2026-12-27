@@ -32,6 +32,9 @@
     The stream buffers the entry in memory. Dropping it without close() discards the entry.
     The archive remains open for other entries.
 
+    The stream is finished when close() returns or raises an exception; after that, the archive can be closed also if the
+    stream object still exists. Until then @ref ZipFile::close() and @ref ZipFile::toData() raise an exception.
+
     @par Example: Writing an entry with streaming
     @code{.py}
 ZipFile zip("archive.zip", "w");

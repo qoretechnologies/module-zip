@@ -2836,13 +2836,9 @@ QoreObject* QoreZipFile::openInputStream(const char* name, ExceptionSink* xsink)
         mz_zip_reader_set_password(reader, password.c_str());
     }
 
-    // Increment active stream count
-    ++active_streams;
-
-    // Create the stream - it will open the entry
+    // Create the stream - it opens the entry and counts itself as active if that succeeds
     ReferenceHolder<ZipInputStream> stream(new ZipInputStream(this, reader, !password.empty(), name, xsink), xsink);
     if (*xsink) {
-        --active_streams;
         return nullptr;
     }
 
