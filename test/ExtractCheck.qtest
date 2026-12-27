@@ -1113,6 +1113,11 @@ public class ExtractCheckTest inherits QUnit::Test {
                     zip.addFile("a.txt", file, opts);
                     return zip.toData();
                 },
+                "addPath": binary sub () {
+                    ZipFile zip();
+                    zip.addPath(file, dirname(file), opts);
+                    return zip.toData();
+                },
                 "recompress": binary sub () {
                     {
                         ZipFile zip(changed, "w");
@@ -1139,8 +1144,11 @@ public class ExtractCheckTest inherits QUnit::Test {
                 assertEq(method.key == "none", make_hex_string(data).find(hash_text) >= 0, what + ": hash");
                 ZipFile zip(data);
                 zip.setPassword("invented");
-                assertEq(text, zip.readText("a.txt"), what + ": content");
-                assertEq(raw.checksums[1], zip.getEntry("a.txt").crc32, what + ": getEntry()");
+                # addPath() names it with its path
+                string name = zip.entries()[0].name;
+                assertEq(text, zip.readText(name), what + ": content");
+                assertEq((raw.checksums[1], method.value), zip.getEntry(name){"crc32", "encryption_method"}.values(),
+                    what + ": getEntry()");
             }
         }
     }

@@ -835,17 +835,18 @@ void QoreZipFile::applyEncryption(void* writer, const std::string& pwd, int encr
         return;
     }
 
-    mz_zip_writer_set_aes(writer, 1);
+    // ZIP_EM_AES_256 or any other AES value — default to strongest
+    uint8_t strength = MZ_AES_STRENGTH_256;
+    if (encryption_method == ZIP_EM_AES_128) {
+        strength = MZ_AES_STRENGTH_128;
+    } else if (encryption_method == ZIP_EM_AES_192) {
+        strength = MZ_AES_STRENGTH_192;
+    }
+    // for the entries that the writer makes itself; patches/minizip-aes-strength.patch
+    mz_zip_writer_set_aes(writer, strength);
     if (file_info) {
         file_info->aes_version = MZ_AES_VERSION;
-        if (encryption_method == ZIP_EM_AES_128) {
-            file_info->aes_strength = MZ_AES_STRENGTH_128;
-        } else if (encryption_method == ZIP_EM_AES_192) {
-            file_info->aes_strength = MZ_AES_STRENGTH_192;
-        } else {
-            // ZIP_EM_AES_256 or any other AES value — default to strongest
-            file_info->aes_strength = MZ_AES_STRENGTH_256;
-        }
+        file_info->aes_strength = strength;
     }
 }
 
