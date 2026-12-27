@@ -38,11 +38,18 @@ ZipInputStream is = zip.openRead("large_file.bin");
 while (*binary data = is.read(65536)) {
     # process chunk of data
 }
+zip.close();
     @endcode
 
     The size and the checksum of the content are compared at its end: with a damaged entry, read() or peek() raises an
     exception there instead of returning the last bytes. What was read before is not checked yet, so use it only after
     the whole entry was read. An entry that is not read to its end is not checked.
+
+    The stream is finished when the last bytes of the entry were read, or when read() or peek() raised an exception;
+    after that, the archive can be closed also if the stream object still exists. At the end of the data, further calls
+    report the end again; after an exception, they raise an exception again. A stream that was not read to its end is
+    finished when the object is destroyed (for example, with the @ref delete "delete operator" or at the end of its
+    scope); until then @ref ZipFile::close() raises an exception.
 
     @note This class is not thread-safe. Concurrent access from multiple threads requires external synchronization.
 

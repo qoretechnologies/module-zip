@@ -1,0 +1,514 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# test-platform: macos - native zip stream lifetimes
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%requires QUnit
+%requires FsUtil
+%requires zip
+%exec-class ActiveStreamsTest
+
+class ActiveStreamsTest inherits QUnit::Test {
+    private {
+        const Content = "Entry content that is read in more than one piece";
+        const ActiveRegex = "1 active stream";
+    }
+
+    constructor() : Test("ActiveStreams", "1.0") {
+        addTestCase("closed output stream in scope", \closedOutput());
+        addTestCase("StreamWriter holds a closed output stream", \streamWriter());
+        addTestCase("on_exit closes the stream and the archive", \onExit());
+        addTestCase("toData() with a closed output stream in scope", \closedOutputToData());
+        addTestCase("open output stream", \openOutput());
+        addTestCase("output stream whose entry cannot be added", \failedOutput());
+        addTestCase("dropped output stream", \droppedOutput());
+        addTestCase("input stream read to its end in scope", \finishedInput());
+        addTestCase("input stream finished by peek()", \finishedByPeek());
+        addTestCase("input stream finished by one read()", \finishedByOneRead());
+        addTestCase("last byte is peeked", \lastByte());
+        addTestCase("damaged entry", \damagedInput());
+        addTestCase("StreamReader holds a finished input stream", \streamReader());
+        addTestCase("input stream not read to its end", \unfinishedInput());
+        addTestCase("finished input stream does not affect a later one", \laterInput());
+        addTestCase("several streams", \severalStreams());
+        addTestCase("entry that cannot be opened", \failedOpen());
+        addTestCase("streams outlive the ZipFile object", \orphanedStreams());
+        addTestCase("output streams in threads", \threads());
+        set_return_value(main());
+    }
+
+    private binary makeArchive() {
+        ZipFile zip();
+        zip.addText("deflated", Content);
+        zip.addText("stored", Content, NOTHING, <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        zip.addText("encrypted", Content, NOTHING, <ZipAddOptions>{
+            "password": "right",
+            "encryption_method": ZIP_EM_AES_256,
+        });
+        zip.addText("empty", "");
+        return zip.toData();
+    }
+
+    private string readAll(ZipInputStream is, int size = 10) {
+        binary data = binary();
+        while (*binary chunk = is.read(size)) {
+            data += chunk;
+        }
+        return data.toString("UTF-8");
+    }
+
+    private checkEntry(string path, string name, string content) {
+        ZipFile zip(path, "r");
+        assertEq((name,), (map $1.name, zip.entries()));
+        assertEq(content, zip.readText(name));
+        zip.close();
+    }
+
+    # returns the number of descriptors that this process has open for the file
+    private int countOpen(string path) {
+        Dir fds();
+        fds.chdir("/proc/self/fd");
+        int count = 0;
+        foreach string fd in (fds.list()) {
+            try {
+                if (readlink("/proc/self/fd/" + fd) == path) {
+                    ++count;
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                # the descriptor of the directory listing itself is closed already
+                if (ex.err != "READLINK-ERROR") {
+                    rethrow;
+                }
+            }
+        }
+        return count;
+    }
+
+    closedOutput() {
+        TmpDir tmp();
+        string path = tmp.path + "/a.zip";
+        ZipFile zip(path, "w");
+        ZipOutputStream os = zip.openWrite("entry");
+        os.write(binary("one "));
+        os.write(binary("two"));
+        os.close();
+        # a second close() must not release the stream again
+        os.close();
+        zip.close();
+        checkEntry(path, "entry", "one two");
+
+        # the stream still exists: it must not reach the closed archive
+        os.close();
+        assertThrows("OUTPUT-STREAM-CLOSED-ERROR", \os.write(), binary("late"));
+        delete os;
+        zip.close();
+        checkEntry(path, "entry", "one two");
+    }
+
+    streamWriter() {
+        TmpDir tmp();
+        string path = tmp.path + "/a.zip";
+        ZipFile zip(path, "w");
+        ZipOutputStream os = zip.openWrite("entry");
+        StreamWriter writer(os);
+        writer.print("text");
+        assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+        os.close();
+        zip.close();
+        checkEntry(path, "entry", "text");
+        assertThrows("OUTPUT-STREAM-CLOSED-ERROR", \writer.print(), "late");
+    }
+
+    onExit() {
+        TmpDir tmp();
+        string path = tmp.path + "/a.zip";
+        {
+            ZipFile zip(path, "w");
+            on_exit zip.close();
+            ZipOutputStream os = zip.openWrite("entry");
+            on_exit os.close();
+            StreamWriter writer(os);
+            writer.print("text");
+        }
+        checkEntry(path, "entry", "text");
+    }
+
+    closedOutputToData() {
+        ZipFile zip();
+        ZipOutputStream os = zip.openWrite("entry");
+        os.write(binary(Content));
+        assertThrows("ZIP-ERROR", ActiveRegex, \zip.toData());
+        os.close();
+        ZipFile reader(zip.toData());
+        assertEq(Content, reader.readText("entry"));
+        reader.close();
+        # both objects are still in scope after the archive data was released
+        os.close();
+        assertThrows("ZIP-ERROR", "closed", \zip.toData());
+    }
+
+    openOutput() {
+        TmpDir tmp();
+        string path = tmp.path + "/a.zip";
+        ZipFile zip(path, "w");
+        ZipOutputStream os = zip.openWrite("entry");
+        os.write(binary("one "));
+        # the refused close() must leave the archive and the stream usable
+        assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+        assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+        os.write(binary("two"));
+        os.close();
+        zip.close();
+        checkEntry(path, "entry", "one two");
+    }
+
+    failedOutput() {
+        TmpDir tmp();
+        string path = tmp.path + "/a.zip";
+        ZipFile zip(path, "w");
+        zip.addText("good", "good");
+        ZipOutputStream os = zip.openWrite("bad", <ZipAddOptions>{"compression_method": 77});
+        os.write(binary("data"));
+        assertThrows("ZIP-ERROR", \os.close());
+        # the failed close() finished the stream exactly once
+        os.close();
+        ZipOutputStream active = zip.openWrite("active");
+        assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+        delete active;
+        zip.close();
+        assertThrows("OUTPUT-STREAM-CLOSED-ERROR", \os.write(), binary("late"));
+    }
+
+    droppedOutput() {
+        TmpDir tmp();
+        string path = tmp.path + "/a.zip";
+        ZipFile zip(path, "w");
+        zip.addText("kept", "kept");
+        ZipOutputStream os = zip.openWrite("dropped");
+        os.write(binary("data"));
+        delete os;
+        zip.close();
+        checkEntry(path, "kept", "kept");
+    }
+
+    finishedInput() {
+        binary archive = makeArchive();
+        foreach string name in ("deflated", "stored", "encrypted", "empty") {
+            ZipFile zip(archive);
+            zip.setPassword("right");
+            ZipInputStream is = zip.openRead(name);
+            assertEq(name == "empty" ? "" : Content, readAll(is), name);
+            # the end of the data is reported again and does not release the stream again
+            assertEq(NOTHING, is.read(1), name);
+            zip.close();
+            # the stream still exists: it must not reach the closed archive
+            assertEq(NOTHING, is.read(1), name);
+            assertEq(-1, is.peek(), name);
+            delete is;
+            zip.close();
+            assertThrows("ZIP-ERROR", "closed", \zip.openRead(), name);
+        }
+    }
+
+    finishedByPeek() {
+        ZipFile zip(makeArchive());
+        ZipInputStream is = zip.openRead("deflated");
+        assertEq(ord("E"), is.peek());
+        assertEq("E", is.read(1).toString("UTF-8"));
+        assertEq(Content.substr(1, -1), is.read(Content.size() - 2).toString("UTF-8"));
+        # one byte is left
+        assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+        assertEq(ord("e"), is.peek());
+        zip.close();
+        assertEq("e", is.read(1).toString("UTF-8"));
+        assertEq(-1, is.peek());
+        assertEq(-1, is.peek());
+        zip.close();
+        assertEq(NOTHING, is.read(1));
+        assertEq(-1, is.peek());
+    }
+
+    finishedByOneRead() {
+        # the last bytes finish the stream, also if the end was not reported yet
+        foreach int size in (Content.size(), 1000) {
+            ZipFile zip(makeArchive());
+            ZipInputStream is = zip.openRead("deflated");
+            assertEq(Content, is.read(size).toString("UTF-8"));
+            zip.close();
+            assertEq(-1, is.peek());
+            assertEq(NOTHING, is.read(1));
+        }
+    }
+
+    lastByte() {
+        ZipFile writer();
+        writer.addText("one", "x");
+        writer.addText("three", "abc");
+        binary archive = writer.toData();
+        {
+            ZipFile zip(archive);
+            ZipInputStream is = zip.openRead("one");
+            assertEq(ord("x"), is.peek());
+            assertEq(ord("x"), is.peek());
+            # the byte is kept in the stream: the archive is not needed any more
+            zip.close();
+            assertEq(ord("x"), is.peek());
+            assertEq("x", is.read(1).toString("UTF-8"));
+            assertEq(NOTHING, is.read(1));
+            assertEq(-1, is.peek());
+        }
+        foreach int size in (1, 10) {
+            ZipFile zip(archive);
+            ZipInputStream is = zip.openRead("three");
+            assertEq("ab", is.read(2).toString("UTF-8"));
+            assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+            assertEq(ord("c"), is.peek());
+            assertEq(ord("c"), is.peek());
+            zip.close();
+            assertEq("c", is.read(size).toString("UTF-8"));
+            assertEq(NOTHING, is.read(size));
+            assertEq(-1, is.peek());
+        }
+    }
+
+    # returns an archive with an entry "a" whose stored content does not have the checksum of the archive
+    private binary makeDamaged(string content) {
+        ZipFile writer();
+        writer.addText("a", content, NOTHING, <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        writer.addText("b", Content);
+        string hex = writer.toData().toHex();
+        # the local header has 30 bytes; the name has one
+        int pos = 31 * 2;
+        assertEq(binary(content).toHex(), hex.substr(pos, content.size() * 2));
+        splice hex, pos, 2, "58";
+        return parse_hex_string(hex);
+    }
+
+    damagedInput() {
+        {
+            ZipFile zip(makeDamaged("content"));
+            ZipInputStream is = zip.openRead("a");
+            assertEq("Xo", is.read(2).toString("UTF-8"));
+            assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+            assertThrows("ZIP-STREAM-ERROR", "damaged", \is.read(), 100);
+            # the error finished the stream exactly once
+            ZipInputStream active = zip.openRead("b");
+            assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+            assertEq(Content, readAll(active));
+            zip.close();
+            # the error is not an end of the data
+            assertThrows("ZIP-STREAM-ERROR", \is.read(), 1);
+            assertThrows("ZIP-STREAM-ERROR", \is.peek());
+            assertThrows("ZIP-STREAM-ERROR", \is.read(), 100);
+        }
+        # peek() finds the error
+        {
+            ZipFile zip(makeDamaged("c"));
+            ZipInputStream is = zip.openRead("a");
+            assertThrows("ZIP-STREAM-ERROR", "damaged", \is.peek());
+            zip.close();
+            assertThrows("ZIP-STREAM-ERROR", \is.peek());
+            assertThrows("ZIP-STREAM-ERROR", \is.read(), 1);
+        }
+        # a stream that is destroyed after an error
+        {
+            ZipFile zip(makeDamaged("content"));
+            ZipInputStream is = zip.openRead("a");
+            assertThrows("ZIP-STREAM-ERROR", "damaged", \is.read(), 100);
+            delete is;
+            ZipInputStream active = zip.openRead("b");
+            assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+            delete active;
+            zip.close();
+            assertThrows("ZIP-ERROR", "closed", \zip.count());
+        }
+    }
+
+    streamReader() {
+        ZipFile writer();
+        writer.addText("lines", "one\ntwo\n");
+        ZipFile zip(writer.toData());
+        ZipInputStream is = zip.openRead("lines");
+        StreamReader reader(is, "UTF-8");
+        assertEq("one", reader.readLine());
+        assertEq("two", reader.readLine());
+        assertEq(NOTHING, reader.readLine());
+        zip.close();
+        assertEq(NOTHING, reader.readLine());
+    }
+
+    unfinishedInput() {
+        ZipFile zip(makeArchive());
+        ZipInputStream is = zip.openRead("deflated");
+        assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+        assertEq(Content.substr(0, 5), is.read(5).toString("UTF-8"));
+        # the refused close() must leave the stream usable
+        assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+        assertEq(Content.substr(5), readAll(is));
+        zip.close();
+
+        # destroying the object also finishes the stream
+        ZipFile zip2(makeArchive());
+        ZipInputStream is2 = zip2.openRead("deflated");
+        assertEq(5, is2.read(5).size());
+        delete is2;
+        zip2.close();
+        assertThrows("ZIP-ERROR", "closed", \zip2.openRead(), "deflated");
+    }
+
+    laterInput() {
+        ZipFile zip(makeArchive());
+        ZipInputStream first = zip.openRead("deflated");
+        assertEq(Content, readAll(first));
+        ZipInputStream second = zip.openRead("stored");
+        assertEq(Content.substr(0, 5), second.read(5).toString("UTF-8"));
+        # neither call may touch the entry that the second stream reads
+        assertEq(NOTHING, first.read(1));
+        delete first;
+        assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+        assertEq(Content.substr(5), readAll(second));
+        zip.close();
+    }
+
+    severalStreams() {
+        ZipFile zip();
+        list<ZipOutputStream> streams = map zip.openWrite("entry-" + $1), xrange(3);
+        map $1.write(binary("data")), streams;
+        assertThrows("ZIP-ERROR", "3 active stream", \zip.toData());
+        streams[1].close();
+        streams[1].close();
+        assertThrows("ZIP-ERROR", "2 active stream", \zip.toData());
+        streams[0].close();
+        assertThrows("ZIP-ERROR", ActiveRegex, \zip.toData());
+        streams[2].close();
+        ZipFile reader(zip.toData());
+        assertEq(("entry-1", "entry-0", "entry-2"), (map $1.name, reader.entries()));
+        reader.close();
+    }
+
+    failedOpen() {
+        ZipFile zip(makeArchive());
+        zip.setPassword("wrong");
+        assertThrows("ZIP-PASSWORD-ERROR", "failed to open entry", \zip.openRead(), "encrypted");
+        assertThrows("ZIP-ERROR", "not found", \zip.openRead(), "missing");
+        # the failed calls must not hide the stream that is being read
+        ZipInputStream is = zip.openRead("deflated");
+        assertEq(5, is.read(5).size());
+        assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+        assertEq(Content.substr(5), readAll(is));
+        zip.close();
+
+        # a failed call alone does not keep the archive open
+        ZipFile zip2(makeArchive());
+        zip2.setPassword("wrong");
+        assertThrows("ZIP-PASSWORD-ERROR", \zip2.openRead(), "encrypted");
+        zip2.close();
+        assertThrows("ZIP-ERROR", "closed", \zip2.count());
+
+        # without a password, encrypted entries are refused before they are opened
+        ZipFile writer();
+        writer.addText("empty", "", NOTHING, <ZipAddOptions>{"password": "right"});
+        foreach hash<auto> entry in (({"empty": writer.toData()}, {"encrypted": makeArchive()})) {
+            string name = entry.firstKey();
+            ZipFile zip3(entry{name});
+            assertThrows("ZIP-PASSWORD-ERROR", "no password", \zip3.openRead(), name);
+            assertThrows("ZIP-PASSWORD-ERROR", "no password", \zip3.openRead(), name);
+            zip3.close();
+            assertThrows("ZIP-ERROR", "closed", \zip3.count(), NOTHING, name);
+        }
+    }
+
+    orphanedStreams() {
+        # a stream that is being read keeps the archive open
+        {
+            ZipFile zip(makeArchive());
+            ZipInputStream is = zip.openRead("deflated");
+            assertEq(5, is.read(5).size());
+            assertThrows("ZIP-ERROR", ActiveRegex, sub () { delete zip; });
+            assertEq(Content.substr(5), readAll(is));
+            assertEq(-1, is.peek());
+        }
+        # the stream is destroyed after the archive without being read to its end
+        {
+            ZipFile zip(makeArchive());
+            ZipInputStream is = zip.openRead("stored");
+            assertThrows("ZIP-ERROR", ActiveRegex, sub () { delete zip; });
+            assertEq(ord("E"), is.peek());
+            delete is;
+        }
+        # the archive's file is closed with the last stream
+        TmpDir tmp();
+        string input = tmp.path + "/in.zip";
+        File file();
+        file.open2(input, O_CREAT | O_WRONLY);
+        file.write(makeArchive());
+        file.close();
+        {
+            ZipFile zip(input, "r");
+            ZipInputStream is = zip.openRead("deflated");
+            assertThrows("ZIP-ERROR", ActiveRegex, sub () { delete zip; });
+            if (is_dir("/proc/self/fd")) {
+                assertEq(1, countOpen(input));
+            }
+            assertEq(Content, readAll(is));
+            delete is;
+            if (is_dir("/proc/self/fd")) {
+                assertEq(0, countOpen(input));
+            }
+        }
+        # finished streams do not prevent the destruction
+        {
+            ZipFile zip(makeArchive());
+            ZipInputStream is = zip.openRead("deflated");
+            assertEq(Content, readAll(is));
+            delete zip;
+            assertEq(NOTHING, is.read(1));
+        }
+        # an output stream still completes its entry
+        string path = tmp.path + "/a.zip";
+        {
+            ZipFile zip(path, "w");
+            ZipOutputStream os = zip.openWrite("entry");
+            assertThrows("ZIP-ERROR", ActiveRegex, sub () { delete zip; });
+            os.write(binary("data"));
+            os.close();
+            delete os;
+        }
+        checkEntry(path, "entry", "data");
+    }
+
+    threads() {
+        const int Threads = 8;
+        const int Entries = 20;
+        ZipFile zip();
+        # keeps every stream object alive until after the archive was finalized
+        Queue streams();
+        Queue errors();
+        Counter done();
+        for (int i = 0; i < Threads; ++i) {
+            done.inc();
+            background sub (int id) {
+                on_exit done.dec();
+                try {
+                    for (int j = 0; j < Entries; ++j) {
+                        ZipOutputStream os = zip.openWrite(sprintf("%d-%d", id, j));
+                        os.write(binary(string(j)));
+                        os.close();
+                        streams.push(os);
+                    }
+                } catch (hash<ExceptionInfo> ex) {
+                    errors.push(ex.err + ": " + ex.desc);
+                }
+            }(i);
+        }
+        done.waitForZero();
+        assertEq(0, errors.size(), errors.empty() ? "no errors" : errors.get());
+        assertEq(Threads * Entries, streams.size());
+        ZipFile reader(zip.toData());
+        assertEq(Threads * Entries, reader.count());
+        assertEq("7", reader.readText("3-7"));
+        reader.close();
+        streams.clear();
+        assertThrows("ZIP-ERROR", "closed", \zip.toData());
+    }
+}

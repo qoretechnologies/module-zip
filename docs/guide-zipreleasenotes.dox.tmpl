@@ -19,6 +19,11 @@
       the archive, which replaces it only if it is complete and gets its permissions; the policy of a sandboxed program
       must allow writing, creating and deleting for it; the new file has the name of the archive with a dot and six
       characters added, and stays there if the process is killed meanwhile
+    - an archive can be closed when a @ref Qore::Zip::ZipInputStream was read to its end or raised an exception, also if
+      the stream object still exists; before, @ref Qore::Zip::ZipFile::close() raised \c ZIP-ERROR until the object was
+      destroyed
+    - @ref Qore::Zip::ZipFile::close() counts the open streams correctly after @ref Qore::Zip::ZipFile::openRead() failed
+    - a @ref Qore::Zip::ZipInputStream keeps its archive open if the @ref Qore::Zip::ZipFile object is destroyed first
 
     @section zip_1_1 zip Module Version 1.1
     - @ref Qore::Zip::ZipOutputStream buffers an entry until explicit close() and discards it on destruction

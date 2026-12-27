@@ -413,10 +413,15 @@ ZipFile::destructor() {
 }
 
 //! Closes the archive
-/** The end of a new archive is written here. The archive is closed also if an exception is raised.
+/** The end of a new archive is written here. The archive is closed also if this fails, but not if one of its streams is
+    not finished.
 
     @throw ZIP-ERROR error closing the archive, for example if its end cannot be written; the archive is not complete
         then
+    @throw ZIP-ERROR a stream of the archive is not finished: a @ref ZipOutputStream that was not closed, or a
+        @ref ZipInputStream that was not read to its end; the archive stays open in this case
+
+    @note Stream objects that are finished do not have to be destroyed before the archive is closed.
 */
 nothing ZipFile::close() {
     zf->close(xsink);
@@ -427,7 +432,8 @@ nothing ZipFile::close() {
 
     @return the archive as binary data
 
-    @throw ZIP-ERROR error getting archive data or archive not in memory mode
+    @throw ZIP-ERROR error getting archive data, archive not in memory mode, or a @ref ZipOutputStream of the archive
+    was not closed
 */
 binary ZipFile::toData() {
     return zf->toData(xsink);

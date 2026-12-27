@@ -29,6 +29,8 @@
 
 ZipInputStream::ZipInputStream(QoreZipFile* p, void* r, bool has_password, const std::string& name, ExceptionSink* xsink)
     : parent(p), entry(r, has_password), entry_name(name), entry_open(false), eof(false), peek_byte(-2) {
+    // The archive must outlive the stream, also if the ZipFile object is destroyed first
+    parent->ref();
     mz_zip_file* info = nullptr;
     int32_t err = mz_zip_reader_entry_get_info(r, &info);
     if (err == MZ_OK) {
@@ -40,20 +42,29 @@ ZipInputStream::ZipInputStream(QoreZipFile* p, void* r, bool has_password, const
         raiseError(err, "failed to open", xsink);
         return;
     }
+    parent->refStream();
+    counted = true;
     entry_open = true;
 }
 
 ZipInputStream::~ZipInputStream() {
-    // before the parent can be closed
+    finish();
+    ExceptionSink xsink;
+    parent->deref(&xsink);
+}
+
+void ZipInputStream::finish() {
     entry.close();
-    // Decrement the parent's active stream count
-    if (parent) {
+    if (counted) {
+        counted = false;
+        // The archive can be closed from here on: the reader must not be used any more
         parent->derefStream();
     }
 }
 
 int32_t ZipInputStream::raiseError(int32_t err, const char* what, ExceptionSink* xsink) {
     entry_open = false;
+    finish();
     if (QoreZipFile::isPasswordError(err, encrypted)) {
         xsink->raiseException("ZIP-PASSWORD-ERROR", "%s entry '%s': no password, wrong password, or damaged data (minizip error %d)",
             what, entry_name.c_str(), err);
@@ -78,15 +89,16 @@ int32_t ZipInputStream::readEntry(void* ptr, int64 limit, ExceptionSink* xsink) 
     } else if (!rc) {
         eof = true;
     }
-    return rc < 0 ? raiseError(rc, "error reading", xsink) : rc;
+    if (rc < 0) {
+        return raiseError(rc, "error reading", xsink);
+    }
+    if (eof) {
+        finish();
+    }
+    return rc;
 }
 
 int64 ZipInputStream::read(void* ptr, int64 limit, ExceptionSink* xsink) {
-    if (!entry_open) {
-        xsink->raiseException("ZIP-STREAM-ERROR", "stream is not open");
-        return 0;
-    }
-
     char* buf = static_cast<char*>(ptr);
     int64 total_read = 0;
 
@@ -101,17 +113,16 @@ int64 ZipInputStream::read(void* ptr, int64 limit, ExceptionSink* xsink) {
     if (eof || limit <= 0) {
         return total_read;
     }
+    if (!entry_open) {
+        xsink->raiseException("ZIP-STREAM-ERROR", "stream is not open");
+        return 0;
+    }
 
     int32_t bytes_read = readEntry(buf, limit, xsink);
     return bytes_read < 0 ? 0 : total_read + bytes_read;
 }
 
 int64 ZipInputStream::peek(ExceptionSink* xsink) {
-    if (!entry_open) {
-        xsink->raiseException("ZIP-STREAM-ERROR", "stream is not open");
-        return -2;
-    }
-
     // Return buffered peek byte if available
     if (peek_byte >= 0) {
         return peek_byte;
@@ -119,6 +130,10 @@ int64 ZipInputStream::peek(ExceptionSink* xsink) {
 
     if (eof) {
         return -1;
+    }
+    if (!entry_open) {
+        xsink->raiseException("ZIP-STREAM-ERROR", "stream is not open");
+        return -2;
     }
 
     // Read one byte and buffer it

@@ -69,18 +69,23 @@ public:
     DLLLOCAL virtual int64 peek(ExceptionSink* xsink) override;
 
 private:
-    QoreZipFile* parent;    //!< parent ZipFile object (not owned, for reference counting)
+    QoreZipFile* parent;    //!< parent archive; the stream holds a reference
     ZipEntryReader entry;   //!< the entry being read
     std::string entry_name; //!< name of the entry being read
     bool encrypted = false; //!< true if the entry is encrypted
     bool entry_open;        //!< true if the entry can be read
-    bool eof;               //!< true if end of entry reached
+    bool counted = false;   //!< true if the stream is counted as active in the archive
+    bool eof;               //!< true if the end of the entry was reached; the last byte can still be in peek_byte
     int peek_byte;          //!< buffered peek byte, -2 if none
 
     //! Reads from the entry; checks it with its last bytes, so that these are given out only if it is right
     DLLLOCAL int32_t readEntry(void* ptr, int64 limit, ExceptionSink* xsink);
 
+    //! Raises an exception and finishes the stream
     DLLLOCAL int32_t raiseError(int32_t err, const char* what, ExceptionSink* xsink);
+
+    //! Closes the entry and ends the stream's use of the archive; has no effect if this was already done
+    DLLLOCAL void finish();
 };
 
 #endif // _QORE_ZIP_ZIPINPUTSTREAM_H

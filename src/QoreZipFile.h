@@ -31,6 +31,7 @@
 
 #include <string>
 #include <atomic>
+#include <cassert>
 #include <map>
 #include <unordered_set>
 #include <unordered_map>
@@ -132,7 +133,13 @@ public:
     DLLLOCAL void refStream() { ++active_streams; }
 
     //! Decrement the active stream count
-    DLLLOCAL void derefStream() { --active_streams; }
+    /** Must be called exactly once for each call to refStream(); the stream must not use the archive's minizip handles
+        after this call, as another thread can close the archive.
+    */
+    DLLLOCAL void derefStream() {
+        [[maybe_unused]] int previous = active_streams--;
+        assert(previous > 0);
+    }
 
     //! Check if there are active streams
     DLLLOCAL bool hasActiveStreams() const { return active_streams > 0; }
@@ -260,7 +267,7 @@ private:
     bool in_memory;
     bool closed;
     bool recover;                    //!< Recovery mode for corrupted archives
-    std::atomic<int> active_streams;     //!< Count of active stream objects
+    std::atomic<int> active_streams;     //!< Count of streams that are not finished
     int64 max_alloc_size;                //!< Maximum size for memory allocations
     // minizip's zero-copy reader borrows the buffer until it is closed. Holding a
     // reference also makes Qore copy-on-write protect it from caller mutations.
