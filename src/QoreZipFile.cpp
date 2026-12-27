@@ -29,9 +29,15 @@
 #include "ZipOutputStream.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 // Forward declarations for class IDs
 DLLLOCAL extern qore_classid_t CID_ZIPINPUTSTREAM;
@@ -311,108 +317,48 @@ bool QoreZipFile::checkOpenUnlocked(ExceptionSink* xsink, bool forWrite) {
     return true;
 }
 
-bool QoreZipFile::validateExtractPath(const char* entry_name, const char* dest_path, ExceptionSink* xsink) {
-    // Check for path traversal attempts
-    if (!entry_name) {
-        return true;
+int QoreZipFile::checkEntryName(const std::string& name, ExceptionSink* xsink) {
+    if (name.empty()) {
+        xsink->raiseException("ZIP-SECURITY-ERROR", "archive entry without a name");
+        return -1;
     }
-
-    // Check for absolute paths
-    if (entry_name[0] == '/') {
-        xsink->raiseException("ZIP-SECURITY-ERROR", "absolute path in archive entry: '%s'", entry_name);
-        return false;
+    if (name.find('\0') != std::string::npos) {
+        xsink->raiseException("ZIP-SECURITY-ERROR", "NUL character in archive entry path: '%s'", name.c_str());
+        return -1;
     }
-
-    // Check for path traversal sequences
-    const char* p = entry_name;
-    while (*p) {
-        // Check for ".." component
-        if (p[0] == '.' && p[1] == '.') {
-            // Check if it's at the start or after a path separator
-            if (p == entry_name || p[-1] == '/') {
-                // Check if it's followed by end, slash, or backslash
-                if (p[2] == '\0' || p[2] == '/' || p[2] == '\\') {
-                    xsink->raiseException("ZIP-SECURITY-ERROR", "path traversal detected in archive entry: '%s'", entry_name);
-                    return false;
-                }
-            }
+    if (name[0] == '/') {
+        xsink->raiseException("ZIP-SECURITY-ERROR", "absolute path in archive entry: '%s'", name.c_str());
+        return -1;
+    }
+    // Windows-style paths
+    if (name.find('\\') != std::string::npos) {
+        xsink->raiseException("ZIP-SECURITY-ERROR", "backslash in archive entry path: '%s'", name.c_str());
+        return -1;
+    }
+    for (const std::string& comp : splitPath(name)) {
+        if (comp == "..") {
+            xsink->raiseException("ZIP-SECURITY-ERROR", "path traversal detected in archive entry: '%s'",
+                name.c_str());
+            return -1;
         }
-        // Also check for backslashes (Windows-style paths)
-        if (*p == '\\') {
-            xsink->raiseException("ZIP-SECURITY-ERROR", "backslash in archive entry path: '%s'", entry_name);
-            return false;
-        }
-        ++p;
     }
-
-    return true;
+    return 0;
 }
 
-std::string QoreZipFile::normalizePath(const std::string& path) {
-    std::vector<std::string> components;
-    std::istringstream ss(path);
-    std::string component;
-    while (std::getline(ss, component, '/')) {
-        if (component.empty() || component == ".") {
-            continue;
+std::vector<std::string> QoreZipFile::splitPath(const std::string& path) {
+    std::vector<std::string> comps;
+    size_t pos = 0;
+    while (pos < path.size()) {
+        size_t end = path.find('/', pos);
+        if (end == std::string::npos) {
+            end = path.size();
         }
-        if (component == "..") {
-            if (!components.empty()) {
-                components.pop_back();
-            }
-        } else {
-            components.push_back(component);
+        if (end > pos && path.compare(pos, end - pos, ".")) {
+            comps.push_back(path.substr(pos, end - pos));
         }
+        pos = end + 1;
     }
-    std::string result;
-    if (!path.empty() && path[0] == '/') {
-        result = "/";
-    }
-    for (size_t i = 0; i < components.size(); ++i) {
-        if (i > 0) {
-            result += "/";
-        }
-        result += components[i];
-    }
-    return result;
-}
-
-bool QoreZipFile::validateSymlink(const char* entry_name, const char* link_target,
-                                   const char* dest_path, ExceptionSink* xsink) {
-    if (!link_target || !*link_target) {
-        return true;
-    }
-
-    // Absolute symlink targets always escape the destination
-    if (link_target[0] == '/') {
-        xsink->raiseException("ZIP-SECURITY-ERROR",
-            "symlink entry '%s' has absolute target '%s'", entry_name, link_target);
-        return false;
-    }
-
-    // Resolve the target relative to the entry's parent directory within dest_path
-    // entry_name = "subdir/link", dest_path = "/dest"
-    // parent = "/dest/subdir", resolved = "/dest/subdir/" + link_target
-    std::string entry_path = std::string(dest_path) + "/" + entry_name;
-    // Get parent directory of the entry
-    size_t last_slash = entry_path.rfind('/');
-    std::string parent_dir = (last_slash != std::string::npos)
-        ? entry_path.substr(0, last_slash) : std::string(dest_path);
-
-    std::string resolved = parent_dir + "/" + link_target;
-    std::string normalized = normalizePath(resolved);
-    std::string norm_dest = normalizePath(dest_path);
-
-    // Ensure normalized path starts with the destination
-    if (normalized.compare(0, norm_dest.size(), norm_dest) != 0
-            || (normalized.size() > norm_dest.size() && normalized[norm_dest.size()] != '/')) {
-        xsink->raiseException("ZIP-SECURITY-ERROR",
-            "symlink entry '%s' target '%s' resolves outside destination directory '%s'",
-            entry_name, link_target, dest_path);
-        return false;
-    }
-
-    return true;
+    return comps;
 }
 
 bool QoreZipFile::isSymlinkEntry() {
@@ -436,31 +382,43 @@ std::string QoreZipFile::getSymlinkTarget(ExceptionSink* xsink) {
     }
 
     // Otherwise, the symlink target is stored as the entry's data content
-    if (file_info->uncompressed_size == 0 || file_info->uncompressed_size >= UINT16_MAX) {
+    if (file_info->uncompressed_size <= 0) {
+        return std::string();
+    }
+    // checked before memory is taken for it
+    if (file_info->uncompressed_size >= PATH_MAX) {
+        xsink->raiseException("ZIP-SECURITY-ERROR", "symlink entry '%s' has a target that is too long",
+            file_info->filename);
         return std::string();
     }
 
-    if (!password.empty()) {
-        mz_zip_reader_set_password(reader, password.c_str());
-    }
-
+    std::string name = file_info->filename;
+    bool encrypted = file_info->flag & MZ_ZIP_FLAG_ENCRYPTED;
     err = mz_zip_reader_entry_open(reader);
     if (err != MZ_OK) {
-        xsink->raiseException("ZIP-ERROR", "failed to open symlink entry for reading: error %d", err);
+        raiseMzError(xsink, err, "read target of symlink", name.c_str(), nullptr, encrypted);
         return std::string();
     }
 
-    std::vector<char> buf(file_info->uncompressed_size + 1, 0);
-    int32_t bytes_read = mz_zip_reader_entry_read(reader, buf.data(), (int32_t)file_info->uncompressed_size);
-    mz_zip_reader_entry_close(reader);
-
+    std::string target((size_t)file_info->uncompressed_size, '\0');
+    size_t size = 0;
+    int32_t bytes_read = 0;
+    while (size < target.size()
+            && (bytes_read = mz_zip_reader_entry_read(reader, &target[size], (int32_t)(target.size() - size))) > 0) {
+        size += bytes_read;
+    }
+    // the checksum is compared here
+    err = mz_zip_reader_entry_close(reader);
     if (bytes_read < 0) {
-        xsink->raiseException("ZIP-ERROR", "failed to read symlink target: error %d", bytes_read);
+        err = bytes_read;
+    }
+    if (err != MZ_OK) {
+        raiseMzError(xsink, err, "read target of symlink", name.c_str(), nullptr, encrypted);
         return std::string();
     }
 
-    buf[bytes_read] = '\0';
-    return std::string(buf.data());
+    target.resize(size);
+    return target;
 }
 
 QoreHashNode* QoreZipFile::createEntryInfo(mz_zip_file* file_info, ExceptionSink* xsink) {
@@ -809,11 +767,14 @@ void QoreZipFile::raiseMzError(ExceptionSink* xsink, int32_t err, const char* co
     // MZ_PASSWORD_ERROR is raised by AES decryption when the password is wrong.
     // MZ_CRC_ERROR is raised by PKWARE ZipCrypto when the password is wrong (CRC check fails at
     // end-of-stream because the decrypted bytes didn't match the original CRC).
+    // It compares one byte before; if that is right by chance, compressed data can also end with MZ_DATA_ERROR or
+    // MZ_BUF_ERROR.
     const char* err_class = "ZIP-ERROR";
     const char* reason = nullptr;
-    if (err == MZ_PASSWORD_ERROR || (err == MZ_CRC_ERROR && entry_encrypted)) {
+    if (err == MZ_PASSWORD_ERROR
+            || (entry_encrypted && (err == MZ_CRC_ERROR || err == MZ_DATA_ERROR || err == MZ_BUF_ERROR))) {
         err_class = "ZIP-PASSWORD-ERROR";
-        reason = "wrong password";
+        reason = "wrong password or damaged data";
     }
 
     if (entry_name && destPath) {
@@ -1062,54 +1023,85 @@ struct ZipDiffEntryRef {
     int64 crc32;
 };
 
-// Callback data for overwrite and entry callbacks
-struct QoreExtractCallbackData {
-    bool overwrite;
-    ResolvedCallReferenceNode* entry_callback;
-    ExceptionSink* xsink;
-    // Entries skipped because they exist on disk and overwrite was false — populated by the overwrite cb.
-    // minizip-ng's save_file masks MZ_EXIST_ERROR from the overwrite cb and returns MZ_OK, so the caller
-    // can only learn that files were skipped by reading this list.
-    std::vector<std::string> skipped;
+//! A file descriptor that is closed with the object
+class ZipFdHolder {
+public:
+    DLLLOCAL explicit ZipFdHolder(int fd = -1) : fd(fd) {
+    }
+
+    ZipFdHolder(const ZipFdHolder&) = delete;
+    ZipFdHolder& operator=(const ZipFdHolder&) = delete;
+
+    DLLLOCAL ~ZipFdHolder() {
+        reset();
+    }
+
+    DLLLOCAL int get() const {
+        return fd;
+    }
+
+    //! Closes the descriptor, and takes another one; returns what close() returned
+    DLLLOCAL int reset(int nfd = -1) {
+        int rc = fd >= 0 ? close(fd) : 0;
+        fd = nfd;
+        return rc;
+    }
+
+private:
+    int fd;
 };
 
-// Static overwrite callback for minizip-ng
-static int32_t zip_overwrite_cb(void* handle, void* userdata, mz_zip_file* file_info, const char* path) {
-    auto* data = static_cast<QoreExtractCallbackData*>(userdata);
-    if (!data->overwrite) {
-        if (file_info && file_info->filename) {
-            data->skipped.emplace_back(file_info->filename);
-        } else if (path) {
-            data->skipped.emplace_back(path);
-        }
-        return MZ_EXIST_ERROR;
+//! What an entry is
+enum class ZipExtractType {
+    File,
+    Directory,
+    Link,
+};
+
+//! An entry that is to be extracted, with its place
+struct ZipExtractItem {
+    //! its position in the central directory
+    int64_t pos;
+    //! the name in the archive
+    std::string name;
+    //! the path for the caller: the destination directory and the entry's name there
+    std::string out_path;
+    //! its place below the destination directory, without links
+    std::string place;
+    //! the target of a link
+    std::string target;
+    ZipExtractType type;
+    bool encrypted;
+};
+
+//! The entries to extract
+struct ZipExtractPlan {
+    //! the destination directory as given
+    std::string dest;
+    //! its real path; empty if it does not exist yet
+    std::string real_dest;
+    bool overwrite = false;
+    bool preserve_paths = true;
+    bool allow_symlinks = false;
+    std::string password;
+    std::string strip_prefix;
+    std::string add_prefix;
+    ResolvedCallReferenceNode* entry_callback = nullptr;
+    std::vector<ZipExtractItem> items;
+    //! what is made at which place; the items do not move any more when it is filled
+    std::map<std::string, const ZipExtractItem*> places;
+    //! the real directories of the directories of the entries, both below the destination
+    std::unordered_map<std::string, std::string> dirs;
+};
+
+static std::string zip_join(const std::string& dir, const std::string& name) {
+    if (dir.empty()) {
+        return name;
     }
-    return MZ_OK;
+    return dir.back() == '/' ? dir + name : dir + "/" + name;
 }
 
-static int32_t zip_entry_cb(void* handle, void* userdata, mz_zip_file* file_info, const char* path) {
-    auto* data = static_cast<QoreExtractCallbackData*>(userdata);
-    if (data->entry_callback && file_info && !*data->xsink) {
-        ReferenceHolder<QoreListNode> args(new QoreListNode(stringTypeInfo), data->xsink);
-        args->push(new QoreStringNode(file_info->filename), data->xsink);
-        data->entry_callback->execValue(*args, data->xsink).discard(data->xsink);
-    }
-    return MZ_OK;
-}
-
-void QoreZipFile::parseExtractOptions(const QoreHashNode* opts, std::string& pwd, bool& overwrite,
-                                       bool& preserve_paths, bool& allow_symlinks,
-                                       std::string& strip_prefix, std::string& add_prefix,
-                                       ResolvedCallReferenceNode*& entry_callback,
-                                       ExceptionSink* xsink) {
-    pwd.clear();
-    overwrite = false;
-    preserve_paths = true;
-    allow_symlinks = false;
-    strip_prefix.clear();
-    add_prefix.clear();
-    entry_callback = nullptr;
-
+void QoreZipFile::parseExtractOptions(const QoreHashNode* opts, ZipExtractPlan& plan) {
     if (!opts) {
         return;
     }
@@ -1117,106 +1109,736 @@ void QoreZipFile::parseExtractOptions(const QoreHashNode* opts, std::string& pwd
     QoreValue v = opts->getKeyValue("password");
     if (!v.isNothing() && v.getType() == NT_STRING) {
         QoreStringValueHelper str(v);
-        pwd.assign(str->c_str(), str->size());
+        plan.password.assign(str->c_str(), str->size());
     }
 
     v = opts->getKeyValue("overwrite");
     if (!v.isNothing()) {
-        overwrite = v.getAsBool();
+        plan.overwrite = v.getAsBool();
     }
 
     v = opts->getKeyValue("preserve_paths");
     if (!v.isNothing()) {
-        preserve_paths = v.getAsBool();
+        plan.preserve_paths = v.getAsBool();
     }
 
     v = opts->getKeyValue("allow_symlinks");
     if (!v.isNothing()) {
-        allow_symlinks = v.getAsBool();
+        plan.allow_symlinks = v.getAsBool();
     }
 
     v = opts->getKeyValue("strip_prefix");
     if (!v.isNothing() && v.getType() == NT_STRING) {
         QoreStringValueHelper str(v);
-        strip_prefix.assign(str->c_str(), str->size());
+        plan.strip_prefix.assign(str->c_str(), str->size());
     }
 
     v = opts->getKeyValue("add_prefix");
     if (!v.isNothing() && v.getType() == NT_STRING) {
         QoreStringValueHelper str(v);
-        add_prefix.assign(str->c_str(), str->size());
+        plan.add_prefix.assign(str->c_str(), str->size());
     }
 
     v = opts->getKeyValue("entry_callback");
     if (!v.isNothing() && (v.getType() == NT_FUNCREF || v.getType() == NT_RUNTIME_CLOSURE)) {
-        entry_callback = const_cast<ResolvedCallReferenceNode*>(v.get<const ResolvedCallReferenceNode>());
+        plan.entry_callback = const_cast<ResolvedCallReferenceNode*>(v.get<const ResolvedCallReferenceNode>());
     }
 }
 
-void QoreZipFile::setupCallbacks(QoreExtractCallbackData& cb_data) {
-    mz_zip_reader_set_overwrite_cb(reader, &cb_data, zip_overwrite_cb);
-    if (cb_data.entry_callback) {
-        mz_zip_reader_set_entry_cb(reader, &cb_data, zip_entry_cb);
+int QoreZipFile::planEntries(ZipExtractPlan& plan, const std::unordered_set<std::string>* name_set,
+                             ExceptionSink* xsink) {
+    void* zip_handle = nullptr;
+    int32_t err = mz_zip_reader_get_zip_handle(reader, &zip_handle);
+    if (err == MZ_OK) {
+        err = mz_zip_reader_goto_first_entry(reader);
     }
-}
+    while (err == MZ_OK) {
+        if (qore_check_cancel(xsink, "checking ZIP archive entries")) {
+            return -1;
+        }
 
-void QoreZipFile::clearCallbacks() {
-    mz_zip_reader_set_overwrite_cb(reader, nullptr, nullptr);
-    mz_zip_reader_set_entry_cb(reader, nullptr, nullptr);
-}
+        mz_zip_file* file_info = nullptr;
+        err = mz_zip_reader_entry_get_info(reader, &file_info);
+        if (err != MZ_OK) {
+            break;
+        }
 
-int32_t QoreZipFile::extractCurrentEntry(const char* destPath, const char* entry_name, bool preserve_paths,
-                                          const std::string& strip_prefix, const std::string& add_prefix,
-                                          std::string& out_path, ExceptionSink* xsink) {
-    std::string resolved_name = entry_name;
+        // the whole name: a NUL in it is refused, and does not end it
+        std::string name(file_info->filename, file_info->filename_size);
+        if (name_set && name_set->find(name.c_str()) == name_set->end()) {
+            err = mz_zip_reader_goto_next_entry(reader);
+            continue;
+        }
+        if (checkEntryName(name, xsink)) {
+            return -1;
+        }
 
-    // Apply strip_prefix
-    if (!strip_prefix.empty()) {
-        if (resolved_name.compare(0, strip_prefix.size(), strip_prefix) == 0) {
-            resolved_name = resolved_name.substr(strip_prefix.size());
+        ZipExtractItem item;
+        item.pos = mz_zip_get_entry(zip_handle);
+        item.encrypted = (file_info->flag & MZ_ZIP_FLAG_ENCRYPTED) != 0;
+        item.type = isSymlinkEntry() ? ZipExtractType::Link
+            : mz_zip_entry_is_dir(zip_handle) == MZ_OK ? ZipExtractType::Directory : ZipExtractType::File;
+
+        // links are skipped by default
+        if (item.type == ZipExtractType::Link && !plan.allow_symlinks) {
+            err = mz_zip_reader_goto_next_entry(reader);
+            continue;
+        }
+
+        std::string resolved = name;
+        if (!plan.strip_prefix.empty() && !resolved.compare(0, plan.strip_prefix.size(), plan.strip_prefix)) {
+            resolved.erase(0, plan.strip_prefix.size());
             // Remove leading slash after stripping
-            if (!resolved_name.empty() && resolved_name[0] == '/') {
-                resolved_name = resolved_name.substr(1);
+            if (!resolved.empty() && resolved[0] == '/') {
+                resolved.erase(0, 1);
+            }
+        }
+        if (!plan.preserve_paths) {
+            size_t pos = resolved.rfind('/');
+            if (pos != std::string::npos) {
+                resolved.erase(0, pos + 1);
+            }
+        }
+        // Skip empty names (can happen after stripping), and the destination directory itself
+        if (resolved.empty() || (item.type == ZipExtractType::Directory && splitPath(resolved).empty())) {
+            err = mz_zip_reader_goto_next_entry(reader);
+            continue;
+        }
+        if (!plan.add_prefix.empty()) {
+            resolved = zip_join(plan.add_prefix, resolved);
+        }
+        // the options can make another path of it
+        if (checkEntryName(resolved, xsink)) {
+            return -1;
+        }
+
+        if (item.type == ZipExtractType::Link) {
+            item.target = getSymlinkTarget(xsink);
+            if (*xsink) {
+                return -1;
+            }
+        }
+        item.name = std::move(name);
+        item.out_path = zip_join(plan.dest, resolved);
+        item.place = std::move(resolved);
+        plan.items.push_back(std::move(item));
+
+        err = mz_zip_reader_goto_next_entry(reader);
+    }
+
+    if (err != MZ_END_OF_LIST) {
+        xsink->raiseException("ZIP-ERROR", "error iterating archive entries: %d", err);
+        return -1;
+    }
+    return 0;
+}
+
+//! Returns the path below the destination of a real path, if it is there
+static bool zip_below(const std::string& real_dest, const std::string& real, std::string& place) {
+    if (real == real_dest) {
+        place.clear();
+        return true;
+    }
+    size_t len = real_dest == "/" ? 0 : real_dest.size();
+    if (real.size() <= len + 1 || real.compare(0, len, real_dest, 0, len) || real[len] != '/') {
+        return false;
+    }
+    place = real.substr(len + 1);
+    return true;
+}
+
+int QoreZipFile::planDirectory(ZipExtractPlan& plan, const std::string& name, const std::vector<std::string>& comps,
+                               size_t count, std::string& real, ExceptionSink* xsink) {
+    std::string dir;
+    for (size_t i = 0; i < count; ++i) {
+        dir = zip_join(dir, comps[i]);
+    }
+    auto known = plan.dirs.find(dir);
+    if (known != plan.dirs.end()) {
+        real = known->second;
+        return 0;
+    }
+
+    real.clear();
+    // if a directory does not exist, there is nothing below it
+    bool exists = !plan.real_dest.empty();
+    for (size_t i = 0; i < count; ++i) {
+        std::string next = zip_join(real, comps[i]);
+        if (exists) {
+            std::string path = zip_join(plan.real_dest, next);
+            struct stat st;
+            if (lstat(path.c_str(), &st)) {
+                if (errno != ENOENT) {
+                    xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to extract entry '%s': cannot look at '%s'",
+                        name.c_str(), path.c_str());
+                    return -1;
+                }
+                exists = false;
+            } else if (S_ISLNK(st.st_mode)) {
+                // a link that is there already is followed if it leads to a directory below the destination
+                std::unique_ptr<char, decltype(&free)> rp(realpath(path.c_str(), nullptr), &free);
+                if (!rp || !zip_below(plan.real_dest, rp.get(), next)) {
+                    xsink->raiseException("ZIP-SECURITY-ERROR", "cannot extract entry '%s': '%s' is a symbolic link "
+                        "that does not lead to a directory below '%s'", name.c_str(), path.c_str(),
+                        plan.dest.c_str());
+                    return -1;
+                }
+                if (stat(path.c_str(), &st)) {
+                    st.st_mode = 0;
+                }
+            }
+            if (exists && !S_ISDIR(st.st_mode)) {
+                xsink->raiseException("ZIP-ERROR", "cannot extract entry '%s': '%s' is not a directory",
+                    name.c_str(), path.c_str());
+                return -1;
+            }
+        }
+        real = std::move(next);
+    }
+    plan.dirs.emplace(std::move(dir), real);
+    return 0;
+}
+
+//! Reads the target of a link; returns false if it cannot be read as a whole
+static bool zip_read_link(const std::string& path, std::string& target) {
+    target.resize(PATH_MAX);
+    ssize_t size = readlink(path.c_str(), &target[0], target.size());
+    if (size < 0 || (size_t)size >= target.size()) {
+        return false;
+    }
+    target.resize(size);
+    return true;
+}
+
+//! One way that the target of a link can lead
+struct ZipLinkWay {
+    //! The place reached, below the destination; it never has a link in it, so ".." leads to the directory above it
+    std::string at;
+    //! The names to go, the next one is the last
+    std::vector<std::string> todo;
+
+    //! Puts the names of a link's target before the others
+    DLLLOCAL void add(const std::string& target) {
+        std::vector<std::string> comps = QoreZipFile::splitPath(target);
+        todo.insert(todo.end(), comps.rbegin(), comps.rend());
+    }
+
+    //! Goes to the directory above; returns false if that is not below the destination
+    DLLLOCAL bool up() {
+        if (at.empty()) {
+            return false;
+        }
+        size_t pos = at.rfind('/');
+        at.erase(pos == std::string::npos ? 0 : pos);
+        return true;
+    }
+};
+
+static int zip_long_way(const ZipExtractItem& item, ExceptionSink* xsink) {
+    xsink->raiseException("ZIP-SECURITY-ERROR", "symlink entry '%s' target '%s' leads to a path that is too long",
+        item.name.c_str(), item.target.c_str());
+    return -1;
+}
+
+int QoreZipFile::followLink(const ZipExtractPlan& plan, const ZipExtractItem& item, ExceptionSink* xsink) {
+    std::vector<ZipLinkWay> ways(1);
+    ways[0].at = item.place;
+    ways[0].up();
+    ways[0].add(item.target);
+    const std::string& root = plan.real_dest.empty() ? plan.dest : plan.real_dest;
+    // for all ways together: what the system follows
+    int links = 0;
+    size_t steps = 0;
+    while (!ways.empty()) {
+        ZipLinkWay& way = ways.back();
+        if (way.todo.empty()) {
+            ways.pop_back();
+            continue;
+        }
+        if (!(++steps % 100) && qore_check_cancel(xsink, "checking ZIP archive links")) {
+            return -1;
+        }
+        if (steps > PATH_MAX) {
+            return zip_long_way(item, xsink);
+        }
+        std::string comp = std::move(way.todo.back());
+        way.todo.pop_back();
+        if (comp == "..") {
+            if (!way.up()) {
+                return 1;
+            }
+            continue;
+        }
+        size_t parent = way.at.size();
+        if (parent) {
+            way.at += '/';
+        }
+        way.at += comp;
+        if (root.size() + 1 + way.at.size() >= PATH_MAX) {
+            return zip_long_way(item, xsink);
+        }
+
+        // what is there already
+        bool exists = false;
+        bool old_link = false;
+        std::string old_target;
+        if (!plan.real_dest.empty()) {
+            std::string path = zip_join(plan.real_dest, way.at);
+            struct stat st;
+            if (!lstat(path.c_str(), &st)) {
+                exists = true;
+                old_link = S_ISLNK(st.st_mode);
+            } else if (errno != ENOENT && errno != ENOTDIR) {
+                xsink->raiseErrnoException("ZIP-ERROR", errno, "cannot check symlink entry '%s': cannot look at '%s'",
+                    item.name.c_str(), path.c_str());
+                return -1;
+            }
+            if (old_link) {
+                if (!zip_read_link(path, old_target)) {
+                    xsink->raiseException("ZIP-SECURITY-ERROR", "cannot check symlink entry '%s': the symbolic link "
+                        "'%s' cannot be read", item.name.c_str(), path.c_str());
+                    return -1;
+                }
+            }
+        }
+
+        // the entry that gets this place: it counts beside an old object that it replaces, as the old one is there
+        // until then, and stays after an error
+        const ZipExtractItem* entry = nullptr;
+        if (!exists || plan.overwrite) {
+            auto i = plan.places.find(way.at);
+            if (i != plan.places.end()) {
+                entry = i->second;
+            }
+        }
+        bool new_link = entry && entry->type == ZipExtractType::Link;
+        if (old_link && new_link && old_target == entry->target) {
+            new_link = false;
+        }
+        if (!old_link && !new_link) {
+            continue;
+        }
+        links += old_link + new_link;
+        if (links > 40) {
+            xsink->raiseException("ZIP-SECURITY-ERROR", "symlink entry '%s' target '%s' leads through too many "
+                "symbolic links", item.name.c_str(), item.target.c_str());
+            return -1;
+        }
+
+        // a link of the archive in the place of something else makes a second way
+        bool both = exists && new_link;
+        ZipLinkWay other;
+        if (both) {
+            other = way;
+        }
+        if (old_link) {
+            if (old_target[0] == '/') {
+                std::string below;
+                if (!zip_below(plan.real_dest, old_target, below)) {
+                    return 1;
+                }
+                way.at.clear();
+                way.add(below);
+            } else {
+                way.at.erase(parent);
+                way.add(old_target);
+            }
+        }
+        if (new_link) {
+            ZipLinkWay& w = both ? other : way;
+            w.at.erase(parent);
+            w.add(entry->target);
+        }
+        // "way" is not valid after this
+        if (both) {
+            ways.push_back(std::move(other));
+        }
+    }
+    return 0;
+}
+
+int QoreZipFile::checkLinkTarget(const ZipExtractPlan& plan, const ZipExtractItem& item, ExceptionSink* xsink) {
+    const char* reason = nullptr;
+    if (item.target.empty()) {
+        reason = "has no valid target";
+    } else if (item.target.find('\0') != std::string::npos) {
+        reason = "has a target with a NUL character";
+    } else if (item.target[0] == '/') {
+        reason = "has an absolute target";
+    } else if (item.target.size() >= PATH_MAX) {
+        reason = "has a target that is too long";
+    }
+    if (reason) {
+        xsink->raiseException("ZIP-SECURITY-ERROR", "symlink entry '%s' %s", item.name.c_str(), reason);
+        return -1;
+    }
+
+    // ".." is allowed at the start only: after another name, which can be a link, it leads to a directory that the text
+    // does not tell
+    std::vector<std::string> todo = splitPath(item.target);
+    bool start = true;
+    for (const std::string& comp : todo) {
+        if (comp != "..") {
+            start = false;
+        } else if (!start) {
+            xsink->raiseException("ZIP-SECURITY-ERROR", "symlink entry '%s' target '%s' has '..' after a name",
+                item.name.c_str(), item.target.c_str());
+            return -1;
+        }
+    }
+
+    int rc = followLink(plan, item, xsink);
+    if (rc > 0) {
+        xsink->raiseException("ZIP-SECURITY-ERROR", "symlink entry '%s' target '%s' resolves outside destination "
+            "directory '%s'", item.name.c_str(), item.target.c_str(), plan.dest.c_str());
+    }
+    return rc ? -1 : 0;
+}
+
+//! Only files and links are replaced, not directories, devices or sockets
+static bool zip_can_replace(mode_t mode) {
+    return S_ISREG(mode) || S_ISLNK(mode);
+}
+
+static int zip_too_long(const ZipExtractItem& item, ExceptionSink* xsink) {
+    xsink->raiseException("ZIP-ERROR", "cannot extract entry '%s': the path or a name in it is too long",
+        item.name.c_str());
+    return -1;
+}
+
+int QoreZipFile::planPlaces(ZipExtractPlan& plan, QoreSandboxManagerHelper& smh, ExceptionSink* xsink) {
+    {
+        std::unique_ptr<char, decltype(&free)> rp(realpath(plan.dest.c_str(), nullptr), &free);
+        if (rp) {
+            plan.real_dest = rp.get();
+        } else if (errno != ENOENT) {
+            xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to extract archive to '%s'", plan.dest.c_str());
+            return -1;
+        }
+    }
+
+    bool have_links = false;
+    for (ZipExtractItem& item : plan.items) {
+        if (qore_check_cancel(xsink, "checking ZIP archive entries")) {
+            return -1;
+        }
+        std::vector<std::string> comps = splitPath(item.place);
+        if (comps.empty()) {
+            xsink->raiseException("ZIP-SECURITY-ERROR", "archive entry '%s' names no file", item.name.c_str());
+            return -1;
+        }
+        // the path must be one that the caller can use, also if the directories are made one by one
+        if (item.out_path.size() >= PATH_MAX
+                || std::any_of(comps.begin(), comps.end(), [](const std::string& c) { return c.size() > NAME_MAX; })) {
+            return zip_too_long(item, xsink);
+        }
+        std::string dir;
+        if (planDirectory(plan, item.name, comps, item.type == ZipExtractType::Directory ? comps.size()
+                : comps.size() - 1, dir, xsink)) {
+            return -1;
+        }
+        item.place = item.type == ZipExtractType::Directory ? std::move(dir) : zip_join(dir, comps.back());
+        have_links |= item.type == ZipExtractType::Link;
+
+        // the real path must be one that the caller can use, too
+        if (zip_join(plan.real_dest.empty() ? plan.dest : plan.real_dest, item.place).size() >= PATH_MAX) {
+            return zip_too_long(item, xsink);
+        }
+
+        // the policy can have other rules below the destination
+        if (smh && !smh->checkFilesystemAccess(zip_join(plan.real_dest.empty() ? plan.dest : plan.real_dest,
+                item.place).c_str(), QSEC_WRITE | QSEC_CREATE, xsink)) {
+            return -1;
+        }
+
+        if (plan.overwrite && item.type != ZipExtractType::Directory && !plan.real_dest.empty()) {
+            std::string path = zip_join(plan.real_dest, item.place);
+            struct stat st;
+            if (!lstat(path.c_str(), &st) && !zip_can_replace(st.st_mode)) {
+                xsink->raiseException("ZIP-ERROR", "cannot extract entry '%s': '%s' is not a file",
+                    item.name.c_str(), path.c_str());
+                return -1;
+            }
+        }
+
+        // a directory that is there already through a link can be the destination itself
+        if (item.place.empty()) {
+            continue;
+        }
+        auto i = plan.places.emplace(item.place, &item);
+        // two files of the same name are handled like a file that is there already
+        if (!i.second && (i.first->second->type != item.type || item.type == ZipExtractType::Link)) {
+            bool link = item.type == ZipExtractType::Link || i.first->second->type == ZipExtractType::Link;
+            xsink->raiseException(link ? "ZIP-SECURITY-ERROR" : "ZIP-ERROR", "archive entry '%s' has the same place "
+                "as another entry of another kind", item.name.c_str());
+            return -1;
+        }
+    }
+
+    // nothing is below a file or a link of the archive
+    for (const auto& i : plan.places) {
+        if (i.second->type == ZipExtractType::Directory) {
+            continue;
+        }
+        std::string below = i.first + "/";
+        auto next = plan.places.lower_bound(below);
+        if (next != plan.places.end() && !next->first.compare(0, below.size(), below)) {
+            bool link = i.second->type == ZipExtractType::Link;
+            xsink->raiseException(link ? "ZIP-SECURITY-ERROR" : "ZIP-ERROR", "archive entry '%s' is below '%s', which "
+                "is a %s in the archive", next->first.c_str(), i.first.c_str(), link ? "symbolic link" : "file");
+            return -1;
+        }
+    }
+
+    if (have_links) {
+        for (const ZipExtractItem& item : plan.items) {
+            if (item.type == ZipExtractType::Link
+                    && (qore_check_cancel(xsink, "checking ZIP archive links") || checkLinkTarget(plan, item, xsink))) {
+                return -1;
             }
         }
     }
+    return 0;
+}
 
-    // Apply preserve_paths: strip directory components if false
-    if (!preserve_paths) {
-        size_t pos = resolved_name.rfind('/');
-        if (pos != std::string::npos) {
-            resolved_name = resolved_name.substr(pos + 1);
+int32_t QoreZipFile::gotoItem(const ZipExtractItem& item) {
+    void* zip_handle = nullptr;
+    int32_t err = mz_zip_reader_get_zip_handle(reader, &zip_handle);
+    if (err != MZ_OK) {
+        return err;
+    }
+    // the items are in the order of the archive, so the entry comes after the current one, if the callback did not use
+    // the archive, too; otherwise it is searched from the start
+    for (bool from_start : {false, true}) {
+        err = from_start ? mz_zip_reader_goto_first_entry(reader) : MZ_OK;
+        while (err == MZ_OK) {
+            if (mz_zip_get_entry(zip_handle) == item.pos) {
+                mz_zip_file* file_info = nullptr;
+                err = mz_zip_reader_entry_get_info(reader, &file_info);
+                if (err == MZ_OK && !item.name.compare(0, std::string::npos, file_info->filename,
+                        file_info->filename_size)) {
+                    return MZ_OK;
+                }
+                break;
+            }
+            err = mz_zip_reader_goto_next_entry(reader);
         }
     }
+    return err == MZ_OK || err == MZ_END_OF_LIST ? MZ_EXIST_ERROR : err;
+}
 
-    // Skip empty names (can happen after stripping)
-    if (resolved_name.empty()) {
-        return MZ_OK;
-    }
+//! Makes a directory with those above it if it is not there; mz_dir_make() cannot be used for "/"
+static int32_t zip_make_dir(const std::string& path) {
+    struct stat st;
+    return !stat(path.c_str(), &st) && S_ISDIR(st.st_mode) ? MZ_OK : mz_dir_make(path.c_str());
+}
 
-    // Apply add_prefix
-    if (!add_prefix.empty()) {
-        std::string prefix = add_prefix;
-        // Ensure prefix ends with / for proper path joining
-        if (prefix.back() != '/') {
-            prefix += '/';
+//! The flags to open a directory that files are made in; it needs no right to read where the system can do without
+#if defined(O_PATH)
+constexpr int zip_dir_flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#elif defined(O_SEARCH)
+constexpr int zip_dir_flags = O_SEARCH | O_DIRECTORY | O_CLOEXEC;
+#else
+constexpr int zip_dir_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+
+//! Opens a directory below an open one, and makes it if it does not exist; never follows a link
+static int zip_open_dir(int dirfd, const char* name) {
+    constexpr int flags = zip_dir_flags | O_NOFOLLOW;
+    int fd = openat(dirfd, name, flags);
+    if (fd < 0 && errno == ENOENT) {
+        if (mkdirat(dirfd, name, 0755) && errno != EEXIST) {
+            return -1;
         }
-        resolved_name = prefix + resolved_name;
+        fd = openat(dirfd, name, flags);
+    }
+    return fd;
+}
+
+int QoreZipFile::writeItem(const ZipExtractPlan& plan, const ZipExtractItem& item, int dirfd, const char* leaf,
+                           ExceptionSink* xsink) {
+    auto sys_error = [&](int err) -> int {
+        xsink->raiseErrnoException("ZIP-ERROR", err, "failed to extract entry '%s' to '%s'", item.name.c_str(),
+            item.out_path.c_str());
+        return -1;
+    };
+
+    struct stat st;
+    if (!fstatat(dirfd, leaf, &st, AT_SYMLINK_NOFOLLOW)) {
+        if (!plan.overwrite) {
+            return 0;
+        }
+        if (!zip_can_replace(st.st_mode)) {
+            xsink->raiseException("ZIP-ERROR", "cannot extract entry '%s': '%s' is not a file", item.name.c_str(),
+                item.out_path.c_str());
+            return -1;
+        }
+        if (unlinkat(dirfd, leaf, 0)) {
+            return sys_error(errno);
+        }
+    } else if (errno != ENOENT) {
+        return sys_error(errno);
     }
 
-    // Validate the remapped path for security
-    if (!validateExtractPath(resolved_name.c_str(), destPath, xsink)) {
-        return MZ_PARAM_ERROR;
+    if (item.type == ZipExtractType::Link) {
+        return symlinkat(item.target.c_str(), dirfd, leaf) ? sys_error(errno) : 1;
     }
 
-    // Construct full output path
-    out_path = destPath;
-    if (!out_path.empty() && out_path.back() != '/') {
-        out_path += '/';
+    int32_t err = gotoItem(item);
+    if (err != MZ_OK) {
+        raiseMzError(xsink, err, "extract", item.name.c_str(), item.out_path.c_str(), item.encrypted);
+        return -1;
     }
-    out_path += resolved_name;
+    if (!plan.password.empty()) {
+        mz_zip_reader_set_password(reader, plan.password.c_str());
+    }
 
-    return mz_zip_reader_entry_save_file(reader, out_path.c_str());
+    // a new file: a link that was made meanwhile is not followed
+    ZipFdHolder fd(openat(dirfd, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666));
+    if (fd.get() < 0) {
+        return sys_error(errno);
+    }
+    bool done = false;
+    ON_BLOCK_EXIT([&]() {
+        // no part of a file stays
+        if (!done) {
+            unlinkat(dirfd, leaf, 0);
+        }
+    });
+
+    err = mz_zip_reader_entry_open(reader);
+    if (err == MZ_OK) {
+        std::vector<char> buf(65536);
+        int32_t size;
+        while ((size = mz_zip_reader_entry_read(reader, buf.data(), (int32_t)buf.size())) > 0) {
+            if (qore_check_cancel(xsink, "extracting ZIP archive entry")) {
+                break;
+            }
+            for (int32_t pos = 0; pos < size;) {
+                ssize_t rc = write(fd.get(), buf.data() + pos, size - pos);
+                if (rc < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    sys_error(errno);
+                    break;
+                }
+                pos += rc;
+            }
+            if (*xsink) {
+                break;
+            }
+        }
+        // the checksum is compared here
+        err = mz_zip_reader_entry_close(reader);
+        if (size < 0) {
+            err = size;
+        }
+    }
+    if (*xsink) {
+        return -1;
+    }
+    if (err != MZ_OK) {
+        raiseMzError(xsink, err, "extract", item.name.c_str(), item.out_path.c_str(), item.encrypted);
+        return -1;
+    }
+
+    mz_zip_file* file_info = nullptr;
+    if (mz_zip_reader_entry_get_info(reader, &file_info) == MZ_OK) {
+        struct timespec times[2] = {};
+        times[0].tv_sec = file_info->accessed_date;
+        times[1].tv_sec = file_info->modified_date;
+        futimens(fd.get(), times);
+        uint32_t attrib = 0;
+        if (mz_zip_attrib_convert(MZ_HOST_SYSTEM(file_info->version_madeby), file_info->external_fa,
+                MZ_VERSION_MADEBY_HOST_SYSTEM, &attrib) == MZ_OK) {
+            // an archive gives nobody the rights of another user
+            fchmod(fd.get(), attrib & 0777);
+        }
+    }
+    // an error of a file system that writes later (quota, network) can come here
+    if (fd.reset() && errno != EINTR) {
+        return sys_error(errno);
+    }
+    done = true;
+    return 1;
+}
+
+int QoreZipFile::extractIntern(ZipExtractPlan& plan, const QoreListNode* names,
+                               const std::unordered_set<std::string>* name_set, QoreSandboxManagerHelper& smh,
+                               QoreListNode* extracted, QoreListNode* skipped, ExceptionSink* xsink) {
+    // Pre-check: any encrypted entry without a password → clear error, no I/O.
+    if (!checkPasswordAvailableUnlocked(plan.password, names, xsink)) {
+        return -1;
+    }
+    // the reader keeps the pointer only
+    ON_BLOCK_EXIT([this]() {
+        mz_zip_reader_set_password(reader, password.empty() ? nullptr : password.c_str());
+    });
+    if (!plan.password.empty()) {
+        mz_zip_reader_set_password(reader, plan.password.c_str());
+    }
+
+    // everything is checked before anything is written
+    if (planEntries(plan, name_set, xsink) || planPlaces(plan, smh, xsink)) {
+        return -1;
+    }
+    if (plan.items.empty()) {
+        return 0;
+    }
+
+    int32_t err = zip_make_dir(plan.dest);
+    if (err != MZ_OK) {
+        raiseMzError(xsink, err, "extract archive", nullptr, plan.dest.c_str(), false);
+        return -1;
+    }
+    // the directory that was looked at, if there was one
+    ZipFdHolder dest(open(plan.real_dest.empty() ? plan.dest.c_str() : plan.real_dest.c_str(),
+        zip_dir_flags));
+    if (dest.get() < 0) {
+        xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to extract archive to '%s'", plan.dest.c_str());
+        return -1;
+    }
+
+    for (const ZipExtractItem& item : plan.items) {
+        if (qore_check_cancel(xsink, "extracting ZIP archive")) {
+            return -1;
+        }
+        if (plan.entry_callback) {
+            ReferenceHolder<QoreListNode> args(new QoreListNode(stringTypeInfo), xsink);
+            args->push(new QoreStringNode(item.name), xsink);
+            plan.entry_callback->execValue(*args, xsink).discard(xsink);
+            if (*xsink) {
+                return -1;
+            }
+        }
+
+        std::vector<std::string> comps = splitPath(item.place);
+        size_t count = item.type == ZipExtractType::Directory ? comps.size() : comps.size() - 1;
+        ZipFdHolder dir;
+        for (size_t i = 0; i < count; ++i) {
+            int fd = zip_open_dir(i ? dir.get() : dest.get(), comps[i].c_str());
+            if (fd < 0) {
+                xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to extract entry '%s' to '%s'",
+                    item.name.c_str(), item.out_path.c_str());
+                return -1;
+            }
+            dir.reset(fd);
+        }
+        if (item.type == ZipExtractType::Directory) {
+            continue;
+        }
+        int rc = writeItem(plan, item, count ? dir.get() : dest.get(), comps.back().c_str(), xsink);
+        if (rc < 0) {
+            return -1;
+        }
+        if (rc) {
+            extracted->push(new QoreStringNode(item.out_path), xsink);
+        } else if (skipped) {
+            skipped->push(new QoreStringNode(item.out_path), xsink);
+        }
+    }
+    return *xsink ? -1 : 0;
 }
 
 void QoreZipFile::addSymlink(const char* name, const char* target, ExceptionSink* xsink) {
@@ -1264,6 +1886,10 @@ QoreListNode* QoreZipFile::verify(const QoreHashNode* opts, ExceptionSink* xsink
 
     // Apply password if provided
     std::string verify_pwd;
+    // the reader keeps the pointer only
+    ON_BLOCK_EXIT([this]() {
+        mz_zip_reader_set_password(reader, password.empty() ? nullptr : password.c_str());
+    });
     if (opts) {
         QoreValue v = opts->getKeyValue("password");
         if (!v.isNothing() && v.getType() == NT_STRING) {
@@ -1377,270 +2003,21 @@ QoreHashNode* QoreZipFile::extractAll(const char* destPath, const QoreHashNode* 
         return nullptr;
     }
 
-    // Parse options
-    std::string pwd, strip_prefix, add_prefix;
-    bool overwrite, preserve_paths, allow_symlinks;
-    ResolvedCallReferenceNode* entry_callback = nullptr;
-    parseExtractOptions(opts, pwd, overwrite, preserve_paths, allow_symlinks, strip_prefix, add_prefix,
-                         entry_callback, xsink);
+    ZipExtractPlan plan;
+    plan.dest = destPath;
+    parseExtractOptions(opts, plan);
 
-    // Pre-check: any encrypted entry without a password → clear error, no I/O.
-    // Without this, minizip-ng opens the destination file and only fails later when the decompressor
-    // chokes on ciphertext, leaving a 0-byte file on disk.
-    if (!checkPasswordAvailableUnlocked(pwd, nullptr, xsink)) {
-        return nullptr;
-    }
-
-    if (!pwd.empty()) {
-        mz_zip_reader_set_password(reader, pwd.c_str());
-    }
-
-    // Set up callbacks (stack-local data — thread safe)
-    QoreExtractCallbackData cb_data{overwrite, entry_callback, xsink, {}};
-    setupCallbacks(cb_data);
-
-    bool need_manual_loop = !preserve_paths || !strip_prefix.empty() || !add_prefix.empty();
-
-    // Names actually extracted (i.e. not skipped due to existing files)
     ReferenceHolder<QoreListNode> extracted(new QoreListNode(stringTypeInfo), xsink);
-
-    int32_t err;
-    if (need_manual_loop) {
-        // Manual iteration for path manipulation
-        err = mz_zip_reader_goto_first_entry(reader);
-        while (err == MZ_OK) {
-            if (qore_check_cancel(xsink, "extracting ZIP archive")) {
-                break;
-            }
-
-            mz_zip_file* file_info = nullptr;
-            err = mz_zip_reader_entry_get_info(reader, &file_info);
-            if (err != MZ_OK) {
-                break;
-            }
-
-            // Validate original path for security
-            if (!validateExtractPath(file_info->filename, destPath, xsink)) {
-                break;
-            }
-
-            // Symlink handling
-            if (isSymlinkEntry()) {
-                if (!allow_symlinks) {
-                    // Skip symlinks by default
-                    err = mz_zip_reader_goto_next_entry(reader);
-                    continue;
-                }
-                // Validate symlink target
-                std::string target = getSymlinkTarget(xsink);
-                if (*xsink) {
-                    break;
-                }
-                if (!target.empty() && !validateSymlink(file_info->filename, target.c_str(), destPath, xsink)) {
-                    break;
-                }
-            }
-
-            size_t skipped_before = cb_data.skipped.size();
-            std::string out_path;
-            int32_t save_err = extractCurrentEntry(destPath, file_info->filename, preserve_paths, strip_prefix,
-                                                    add_prefix, out_path, xsink);
-            if (*xsink) {
-                break;
-            }
-
-            if (save_err == MZ_OK) {
-                // Directory-entry returns empty out_path; only record real file extractions
-                if (!out_path.empty() && cb_data.skipped.size() == skipped_before) {
-                    size_t len = strlen(file_info->filename);
-                    bool is_dir = (len > 0 && file_info->filename[len - 1] == '/');
-                    if (!is_dir) {
-                        extracted->push(new QoreStringNode(out_path), xsink);
-                    }
-                }
-            } else {
-                bool enc = (file_info->flag & MZ_ZIP_FLAG_ENCRYPTED) != 0;
-                // Clean up any 0-byte file left on disk — minizip-ng creates the destination before
-                // crypto fails, so a wrong password can leave a garbage empty file behind.
-                struct stat st;
-                if (!out_path.empty() && stat(out_path.c_str(), &st) == 0 && st.st_size == 0) {
-                    unlink(out_path.c_str());
-                }
-                raiseMzError(xsink, save_err, "extract", file_info->filename, out_path.c_str(), enc);
-                break;
-            }
-
-            err = mz_zip_reader_goto_next_entry(reader);
-        }
-
-        if (err == MZ_END_OF_LIST) {
-            err = MZ_OK;
-        }
-    } else {
-        // First, validate all entry paths and symlinks for security
-        err = mz_zip_reader_goto_first_entry(reader);
-        while (err == MZ_OK) {
-            mz_zip_file* file_info = nullptr;
-            err = mz_zip_reader_entry_get_info(reader, &file_info);
-            if (err == MZ_OK && file_info) {
-                if (!validateExtractPath(file_info->filename, destPath, xsink)) {
-                    clearCallbacks();
-                    return nullptr;
-                }
-                // Check symlinks in the save_all path too
-                if (isSymlinkEntry()) {
-                    if (!allow_symlinks) {
-                        // For save_all path, we can't skip individual entries — fall back to manual loop
-                        // Reset and use manual loop instead
-                        clearCallbacks();
-                        // Re-parse is safe; re-enter with manual loop forced
-                        setupCallbacks(cb_data);
-                        need_manual_loop = true;
-                        break;
-                    }
-                    std::string target = getSymlinkTarget(xsink);
-                    if (*xsink) {
-                        clearCallbacks();
-                        return nullptr;
-                    }
-                    if (!target.empty() && !validateSymlink(file_info->filename, target.c_str(), destPath, xsink)) {
-                        clearCallbacks();
-                        return nullptr;
-                    }
-                }
-            }
-            err = mz_zip_reader_goto_next_entry(reader);
-        }
-
-        if (need_manual_loop) {
-            // Symlinks detected — re-extract with manual loop to skip them
-            err = mz_zip_reader_goto_first_entry(reader);
-            while (err == MZ_OK) {
-                if (qore_check_cancel(xsink, "extracting ZIP archive")) {
-                    break;
-                }
-
-                mz_zip_file* file_info = nullptr;
-                err = mz_zip_reader_entry_get_info(reader, &file_info);
-                if (err != MZ_OK) {
-                    break;
-                }
-
-                // Skip symlinks
-                if (isSymlinkEntry()) {
-                    err = mz_zip_reader_goto_next_entry(reader);
-                    continue;
-                }
-
-                size_t skipped_before = cb_data.skipped.size();
-                std::string out_path = std::string(destPath) + "/" + file_info->filename;
-                int32_t save_err = mz_zip_reader_entry_save_file(reader, out_path.c_str());
-                if (save_err != MZ_OK) {
-                    bool enc = (file_info->flag & MZ_ZIP_FLAG_ENCRYPTED) != 0;
-                    struct stat st;
-                    if (stat(out_path.c_str(), &st) == 0 && st.st_size == 0) {
-                        unlink(out_path.c_str());
-                    }
-                    raiseMzError(xsink, save_err, "extract", file_info->filename, out_path.c_str(), enc);
-                    break;
-                }
-                if (cb_data.skipped.size() == skipped_before) {
-                    size_t len = strlen(file_info->filename);
-                    bool is_dir = (len > 0 && file_info->filename[len - 1] == '/');
-                    if (!is_dir) {
-                        extracted->push(new QoreStringNode(out_path), xsink);
-                    }
-                }
-
-                err = mz_zip_reader_goto_next_entry(reader);
-            }
-
-            if (err == MZ_END_OF_LIST) {
-                err = MZ_OK;
-            }
-        } else {
-            // save_all path: reports success even when some files are skipped, because minizip-ng's
-            // mz_zip_reader_entry_save_file returns MZ_OK whenever the overwrite_cb denies overwrite.
-            // Our overwrite_cb records names into cb_data.skipped, so we can still report accurately.
-            err = mz_zip_reader_save_all(reader, destPath);
-
-            // Rebuild the extracted list by iterating entries and subtracting skipped names
-            if (err == MZ_OK) {
-                std::unordered_set<std::string> skipped_set(cb_data.skipped.begin(), cb_data.skipped.end());
-                int32_t iter = mz_zip_reader_goto_first_entry(reader);
-                int count = 0;
-                while (iter == MZ_OK) {
-                    if ((++count % 100 == 0)
-                        && qore_check_cancel(xsink, "building extraction result")) {
-                        break;
-                    }
-                    mz_zip_file* fi = nullptr;
-                    if (mz_zip_reader_entry_get_info(reader, &fi) != MZ_OK || !fi) {
-                        break;
-                    }
-                    size_t nlen = strlen(fi->filename);
-                    bool is_dir = (nlen > 0 && fi->filename[nlen - 1] == '/');
-                    if (!is_dir && !skipped_set.count(fi->filename)) {
-                        std::string full = std::string(destPath) + "/" + fi->filename;
-                        extracted->push(new QoreStringNode(full), xsink);
-                    }
-                    iter = mz_zip_reader_goto_next_entry(reader);
-                }
-            }
-        }
-    }
-
-    // Clean up callbacks
-    clearCallbacks();
-
-    if (*xsink) {
+    ReferenceHolder<QoreListNode> skipped(new QoreListNode(stringTypeInfo), xsink);
+    if (extractIntern(plan, nullptr, nullptr, smh, *extracted, *skipped, xsink)) {
         return nullptr;
-    }
-
-    if (err != MZ_OK) {
-        // Best-effort cleanup: minizip-ng's save_all creates the destination file for each entry
-        // before attempting decryption/decompression; a wrong password (or other crypto failure)
-        // then leaves a 0-byte file on disk. Walk the archive and unlink any 0-byte file that
-        // maps to a non-directory entry and wasn't in the skip set — that is a file we just
-        // tried to write.
-        std::unordered_set<std::string> skipped_set(cb_data.skipped.begin(), cb_data.skipped.end());
-        bool any_encrypted = false;
-        if (mz_zip_reader_goto_first_entry(reader) == MZ_OK) {
-            do {
-                mz_zip_file* fi = nullptr;
-                if (mz_zip_reader_entry_get_info(reader, &fi) != MZ_OK || !fi) {
-                    break;
-                }
-                if (fi->flag & MZ_ZIP_FLAG_ENCRYPTED) {
-                    any_encrypted = true;
-                }
-                size_t nlen = strlen(fi->filename);
-                bool is_dir = (nlen > 0 && fi->filename[nlen - 1] == '/');
-                if (!is_dir && !skipped_set.count(fi->filename)) {
-                    std::string full = std::string(destPath) + "/" + fi->filename;
-                    struct stat st;
-                    if (stat(full.c_str(), &st) == 0 && st.st_size == 0) {
-                        unlink(full.c_str());
-                    }
-                }
-            } while (mz_zip_reader_goto_next_entry(reader) == MZ_OK);
-        }
-        raiseMzError(xsink, err, "extract archive", nullptr, destPath, any_encrypted);
-        return nullptr;
-    }
-
-    // Build the skipped list (full paths for parity with extracted)
-    ReferenceHolder<QoreListNode> skipped_list(new QoreListNode(stringTypeInfo), xsink);
-    for (const auto& name : cb_data.skipped) {
-        std::string full = std::string(destPath) + "/" + name;
-        skipped_list->push(new QoreStringNode(full), xsink);
     }
 
     ReferenceHolder<QoreHashNode> result(new QoreHashNode(hashdeclZipExtractResult, xsink), xsink);
     int64 extracted_count = extracted->size();
-    int64 skipped_count = skipped_list->size();
+    int64 skipped_count = skipped->size();
     result->setKeyValue("extracted", extracted.release(), xsink);
-    result->setKeyValue("skipped", skipped_list.release(), xsink);
+    result->setKeyValue("skipped", skipped.release(), xsink);
     result->setKeyValue("extracted_count", extracted_count, xsink);
     result->setKeyValue("skipped_count", skipped_count, xsink);
     return result.release();
@@ -1665,21 +2042,9 @@ QoreListNode* QoreZipFile::extractEntries(const char* destPath, const QoreListNo
         return nullptr;
     }
 
-    // Parse options
-    std::string pwd, strip_prefix, add_prefix;
-    bool overwrite, preserve_paths, allow_symlinks;
-    ResolvedCallReferenceNode* entry_callback = nullptr;
-    parseExtractOptions(opts, pwd, overwrite, preserve_paths, allow_symlinks, strip_prefix, add_prefix,
-                         entry_callback, xsink);
-
-    // Pre-check: any encrypted requested entry without a password → clear error, no I/O.
-    if (!checkPasswordAvailableUnlocked(pwd, entryNames, xsink)) {
-        return nullptr;
-    }
-
-    if (!pwd.empty()) {
-        mz_zip_reader_set_password(reader, pwd.c_str());
-    }
+    ZipExtractPlan plan;
+    plan.dest = destPath;
+    parseExtractOptions(opts, plan);
 
     // Build set of requested entry names for O(1) lookup
     std::unordered_set<std::string> name_set;
@@ -1698,96 +2063,10 @@ QoreListNode* QoreZipFile::extractEntries(const char* destPath, const QoreListNo
         }
     }
 
-    // Set up callbacks (stack-local data — thread safe)
-    QoreExtractCallbackData cb_data{overwrite, entry_callback, xsink, {}};
-    setupCallbacks(cb_data);
-
     ReferenceHolder<QoreListNode> extracted(new QoreListNode(stringTypeInfo), xsink);
-
-    // Iterate all entries and extract matching ones
-    int32_t err = mz_zip_reader_goto_first_entry(reader);
-    while (err == MZ_OK) {
-        if (qore_check_cancel(xsink, "extracting ZIP archive entries")) {
-            break;
-        }
-
-        mz_zip_file* file_info = nullptr;
-        err = mz_zip_reader_entry_get_info(reader, &file_info);
-        if (err != MZ_OK) {
-            break;
-        }
-
-        // Check if this entry is in the requested set
-        if (!name_set.empty() && name_set.find(file_info->filename) == name_set.end()) {
-            err = mz_zip_reader_goto_next_entry(reader);
-            continue;
-        }
-
-        // Validate original path for security
-        if (!validateExtractPath(file_info->filename, destPath, xsink)) {
-            break;
-        }
-
-        // Symlink handling
-        if (isSymlinkEntry()) {
-            if (!allow_symlinks) {
-                err = mz_zip_reader_goto_next_entry(reader);
-                continue;
-            }
-            std::string target = getSymlinkTarget(xsink);
-            if (*xsink) {
-                break;
-            }
-            if (!target.empty() && !validateSymlink(file_info->filename, target.c_str(), destPath, xsink)) {
-                break;
-            }
-        }
-
-        size_t skipped_before = cb_data.skipped.size();
-        std::string out_path;
-        int32_t save_err = extractCurrentEntry(destPath, file_info->filename, preserve_paths, strip_prefix,
-                                                add_prefix, out_path, xsink);
-        if (*xsink) {
-            break;
-        }
-
-        if (save_err == MZ_OK) {
-            // Only record as extracted if the overwrite callback did NOT deny this write.
-            // minizip-ng's save_file returns MZ_OK even when overwrite is denied, so relying on
-            // save_err alone would add skipped files to the extracted list.
-            if (cb_data.skipped.size() == skipped_before) {
-                size_t len = strlen(file_info->filename);
-                bool is_dir = (len > 0 && file_info->filename[len - 1] == '/');
-                if (!is_dir) {
-                    extracted->push(new QoreStringNode(out_path), xsink);
-                }
-            }
-        } else {
-            bool enc = (file_info->flag & MZ_ZIP_FLAG_ENCRYPTED) != 0;
-            // Clean up any 0-byte file left on disk from a failed decryption attempt.
-            struct stat st;
-            if (!out_path.empty() && stat(out_path.c_str(), &st) == 0 && st.st_size == 0) {
-                unlink(out_path.c_str());
-            }
-            raiseMzError(xsink, save_err, "extract", file_info->filename, out_path.c_str(), enc);
-            break;
-        }
-
-        err = mz_zip_reader_goto_next_entry(reader);
-    }
-
-    // Clean up callbacks
-    clearCallbacks();
-
-    if (*xsink) {
+    if (extractIntern(plan, entryNames, entryNames ? &name_set : nullptr, smh, *extracted, nullptr, xsink)) {
         return nullptr;
     }
-
-    if (err != MZ_END_OF_LIST && err != MZ_OK) {
-        xsink->raiseException("ZIP-ERROR", "error iterating archive entries: %d", err);
-        return nullptr;
-    }
-
     return extracted.release();
 }
 
@@ -1842,7 +2121,7 @@ void QoreZipFile::extractEntry(const char* name, const char* destPath, Exception
     }
 
     // Validate path for security
-    if (!validateExtractPath(name, destPath, xsink)) {
+    if (checkEntryName(name, xsink)) {
         return;
     }
 
@@ -1857,9 +2136,20 @@ void QoreZipFile::extractEntry(const char* name, const char* destPath, Exception
         return;
     }
 
+    // there is no option that allows a link here
+    if (isSymlinkEntry()) {
+        xsink->raiseException("ZIP-SECURITY-ERROR", "entry '%s' is a symbolic link; use extractEntries() with "
+            "'allow_symlinks' to extract it", name);
+        return;
+    }
+
     mz_zip_file* file_info = nullptr;
-    if (mz_zip_reader_entry_get_info(reader, &file_info) == MZ_OK && file_info
-        && (file_info->flag & MZ_ZIP_FLAG_ENCRYPTED) && password.empty()) {
+    err = mz_zip_reader_entry_get_info(reader, &file_info);
+    if (err != MZ_OK) {
+        raiseMzError(xsink, err, "extract", name, destPath, false);
+        return;
+    }
+    if ((file_info->flag & MZ_ZIP_FLAG_ENCRYPTED) && password.empty()) {
         xsink->raiseException("ZIP-PASSWORD-ERROR",
             "entry '%s' is encrypted but no password was provided", name);
         return;
@@ -1869,15 +2159,45 @@ void QoreZipFile::extractEntry(const char* name, const char* destPath, Exception
         mz_zip_reader_set_password(reader, password.c_str());
     }
 
-    err = mz_zip_reader_entry_save_file(reader, destPath);
-    if (err != MZ_OK) {
-        bool enc = file_info && (file_info->flag & MZ_ZIP_FLAG_ENCRYPTED) != 0;
-        struct stat st;
-        if (stat(destPath, &st) == 0 && st.st_size == 0) {
-            unlink(destPath);
+    // the path is the caller's: its directories are made and followed as they are
+    std::string dir = destPath;
+    void* zip_handle = nullptr;
+    err = mz_zip_reader_get_zip_handle(reader, &zip_handle);
+    if (err == MZ_OK && mz_zip_entry_is_dir(zip_handle) == MZ_OK) {
+        err = zip_make_dir(destPath);
+        if (err != MZ_OK) {
+            raiseMzError(xsink, err, "extract", name, destPath, false);
         }
-        raiseMzError(xsink, err, "extract", name, destPath, enc);
+        return;
     }
+    size_t pos = dir.rfind('/');
+    std::string leaf = pos == std::string::npos ? dir : dir.substr(pos + 1);
+    dir = pos == std::string::npos ? "." : dir.substr(0, pos + 1);
+    if (leaf.empty() || leaf == "." || leaf == "..") {
+        xsink->raiseException("ZIP-ERROR", "cannot extract entry '%s' to '%s': the path names no file", name, destPath);
+        return;
+    }
+    err = zip_make_dir(dir);
+    if (err != MZ_OK) {
+        raiseMzError(xsink, err, "extract", name, destPath, false);
+        return;
+    }
+    ZipFdHolder dirfd(open(dir.c_str(), zip_dir_flags));
+    if (dirfd.get() < 0) {
+        xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to extract entry '%s' to '%s'", name, destPath);
+        return;
+    }
+
+    // the file itself is written as by the other methods
+    ZipExtractPlan plan;
+    plan.overwrite = true;
+    ZipExtractItem item;
+    item.pos = mz_zip_get_entry(zip_handle);
+    item.name.assign(file_info->filename, file_info->filename_size);
+    item.out_path = destPath;
+    item.type = ZipExtractType::File;
+    item.encrypted = file_info->flag & MZ_ZIP_FLAG_ENCRYPTED;
+    writeItem(plan, item, dirfd.get(), leaf.c_str(), xsink);
 }
 
 void QoreZipFile::deleteEntry(const char* name, ExceptionSink* xsink) {

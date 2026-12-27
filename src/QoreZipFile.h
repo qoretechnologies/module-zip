@@ -31,6 +31,7 @@
 
 #include <string>
 #include <atomic>
+#include <map>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -41,6 +42,11 @@
 
 //! Default memory stream grow size (128KB)
 #define ZIP_MEM_STREAM_GROW_SIZE (128 * 1024)
+
+struct ZipExtractItem;
+struct ZipExtractPlan;
+struct ZipLinkWay;
+class QoreSandboxManagerHelper;
 
 // Open modes
 enum ZipMode {
@@ -56,6 +62,7 @@ enum ZipMode {
     and should only be used from a single thread.
 */
 class QoreZipFile : public AbstractPrivateData {
+    friend struct ZipLinkWay;
 public:
     //! Constructor for file-based archive
     DLLLOCAL QoreZipFile(const char* path, ZipMode mode, ExceptionSink* xsink, bool recover = false);
@@ -250,12 +257,13 @@ private:
     //! Open for writing
     DLLLOCAL void openWrite(ExceptionSink* xsink);
 
-    //! Validate path for extraction (check for path traversal)
-    DLLLOCAL static bool validateExtractPath(const char* entry_name, const char* dest_path, ExceptionSink* xsink);
+    //! Checks the name of an entry: a relative path that does not lead up
+    /** @return 0 for OK, -1 for an exception
+    */
+    DLLLOCAL static int checkEntryName(const std::string& name, ExceptionSink* xsink);
 
-    //! Validate a symlink target stays within the destination directory
-    DLLLOCAL static bool validateSymlink(const char* entry_name, const char* link_target,
-                                          const char* dest_path, ExceptionSink* xsink);
+    //! Returns the components of a path without empty ones and "."
+    DLLLOCAL static std::vector<std::string> splitPath(const std::string& path);
 
     //! Check if the current reader entry is a symlink
     DLLLOCAL bool isSymlinkEntry();
@@ -263,29 +271,56 @@ private:
     //! Get the symlink target for the current entry (from linkname or entry data)
     DLLLOCAL std::string getSymlinkTarget(ExceptionSink* xsink);
 
-    //! Normalize a path by collapsing . and .. components (no filesystem access)
-    DLLLOCAL static std::string normalizePath(const std::string& path);
-
     //! Add binary data as entry (must be called with write lock held)
     DLLLOCAL void addUnlocked(const char* name, const BinaryNode* data, const QoreHashNode* opts, ExceptionSink* xsink);
 
     //! Parse extract options from QoreHashNode
-    DLLLOCAL void parseExtractOptions(const QoreHashNode* opts, std::string& pwd, bool& overwrite,
-                                      bool& preserve_paths, bool& allow_symlinks,
-                                      std::string& strip_prefix, std::string& add_prefix,
-                                      ResolvedCallReferenceNode*& entry_callback,
-                                      ExceptionSink* xsink);
+    DLLLOCAL void parseExtractOptions(const QoreHashNode* opts, ZipExtractPlan& plan);
 
-    //! Set up overwrite and entry callbacks on the reader
-    DLLLOCAL void setupCallbacks(struct QoreExtractCallbackData& cb_data);
+    //! Extracts entries: all are checked before the first one is written
+    /** Must be called with the lock held
 
-    //! Clear all callbacks on the reader
-    DLLLOCAL void clearCallbacks();
+        @param plan the destination and the options
+        @param names the names for the check of passwords
+        @param name_set the names of the entries to extract; nullptr: all
+        @param smh the file-system policy of the caller, if any
+        @param extracted the paths of the files and links made
+        @param skipped the paths of the entries skipped, as there is a file already; can be nullptr
+        @param xsink for exceptions
 
-    //! Extract a single entry to a constructed path (must be called with lock held and entry positioned)
-    DLLLOCAL int32_t extractCurrentEntry(const char* destPath, const char* entry_name, bool preserve_paths,
-                                          const std::string& strip_prefix, const std::string& add_prefix,
-                                          std::string& out_path, ExceptionSink* xsink);
+        @return 0 for OK, -1 for an exception
+    */
+    DLLLOCAL int extractIntern(ZipExtractPlan& plan, const QoreListNode* names,
+                               const std::unordered_set<std::string>* name_set, QoreSandboxManagerHelper& smh,
+                               QoreListNode* extracted, QoreListNode* skipped, ExceptionSink* xsink);
+
+    //! Reads the list of the entries to extract, and checks each name
+    DLLLOCAL int planEntries(ZipExtractPlan& plan, const std::unordered_set<std::string>* name_set,
+                             ExceptionSink* xsink);
+
+    //! Finds the place of each entry, and checks that they are below the destination and fit together
+    DLLLOCAL int planPlaces(ZipExtractPlan& plan, QoreSandboxManagerHelper& smh, ExceptionSink* xsink);
+
+    //! Returns the real directory, below the destination, of a directory of an entry
+    DLLLOCAL int planDirectory(ZipExtractPlan& plan, const std::string& name, const std::vector<std::string>& comps,
+                               size_t count, std::string& real, ExceptionSink* xsink);
+
+    //! Checks that the target of a link is below the destination
+    DLLLOCAL int checkLinkTarget(const ZipExtractPlan& plan, const ZipExtractItem& item, ExceptionSink* xsink);
+
+    //! Follows the target of a link name by name, through the links of the archive and those that are there already
+    /** @return 0 if every way stays below the destination, 1 if one leads outside, -1 for an exception
+    */
+    DLLLOCAL static int followLink(const ZipExtractPlan& plan, const ZipExtractItem& item, ExceptionSink* xsink);
+
+    //! Makes an entry in its open directory
+    /** @return 1 if it was made, 0 if it was skipped, -1 for an exception
+    */
+    DLLLOCAL int writeItem(const ZipExtractPlan& plan, const ZipExtractItem& item, int dirfd, const char* leaf,
+                           ExceptionSink* xsink);
+
+    //! Goes to an entry of the plan
+    DLLLOCAL int32_t gotoItem(const ZipExtractItem& item);
 };
 
 //! QoreZipEntry - private data class for ZipEntry Qore class

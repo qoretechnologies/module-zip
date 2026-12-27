@@ -24,7 +24,7 @@ Source preparation
 ------------------
 
 Export tracked module files except debian/ and src/minizip-ng to
-qore-zip-module_1.0.0~git20260928.1+ds.orig.tar.xz with the matching top-level
+qore-zip-module_1.2.0~git20261227.1+ds.orig.tar.xz with the matching top-level
 directory, then copy debian into the extracted tree. Download the archive from
 vendor-sources.json outside the build and run:
 

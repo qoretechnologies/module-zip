@@ -1,0 +1,864 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+
+/*
+    Qore zip module: tests of the check of all entries before an archive is extracted
+    Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires Util
+%requires zip
+
+%exec-class ExtractCheckTest
+
+public class ExtractCheckTest inherits QUnit::Test {
+    private {
+        string root;
+        int count = 0;
+
+        #! a name that is replaced by another one of the same length in the archive
+        const Placeholder = "PlaceholderName";
+
+        const Links = <ZipExtractOptions>{"allow_symlinks": True};
+        const LinksOver = <ZipExtractOptions>{"allow_symlinks": True, "overwrite": True};
+    }
+
+    constructor() : Test("ExtractCheckTest", "1.0") {
+        root = normalize_dir(tmp_location()) + "/zip_check_" + getpid();
+
+        addTestCase("an entry that is refused leaves nothing behind", \refusedEntryTest());
+        addTestCase("entries that do not fit together", \conflictTest());
+        addTestCase("targets of links", \linkTargetTest());
+        addTestCase("links that are there already", \existingLinkTest());
+        addTestCase("a file or directory that is there already", \existingFileTest());
+        addTestCase("two files of the same name", \sameNameTest());
+        addTestCase("options that change the path", \optionTest());
+        addTestCase("one entry", \oneEntryTest());
+        addTestCase("the entry callback", \callbackTest());
+        addTestCase("permissions and content", \contentTest());
+        addTestCase("the password of a call is for the call", \passwordTest());
+        addTestCase("sandboxed Program", \sandboxTest());
+
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        mkdir(root);
+    }
+
+    globalTearDown() {
+        remove_tree(root);
+    }
+
+    #! removes a directory without following links
+    private static remove_tree(string path) {
+        Dir d();
+        d.chdir(path);
+        foreach string name in (d.list()) {
+            string p = path + "/" + name;
+            if (!is_link(p) && is_dir(p)) {
+                remove_tree(p);
+            } else {
+                unlink(p);
+            }
+        }
+        rmdir(path);
+    }
+
+    private static write_file(string path, string text) {
+        File f();
+        f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(text);
+    }
+
+    #! returns a new directory with "dest" and "outside" in it
+    private string scene() {
+        string dir = root + "/" + ++count;
+        mkdir(dir);
+        mkdir(dir + "/dest");
+        mkdir(dir + "/outside");
+        return dir;
+    }
+
+    private static list<string> tree(string path, string prefix = "") {
+        list<string> l = ();
+        Dir d();
+        d.chdir(path);
+        foreach string name in (sort(d.list())) {
+            push l, prefix + name;
+            string p = path + "/" + name;
+            if (!is_link(p) && is_dir(p)) {
+                l += tree(p, prefix + name + "/");
+            }
+        }
+        return l;
+    }
+
+    #! makes an archive: a list of (name, content), (name, NOTHING, target) or (name) for a directory
+    private static binary archive(list<auto> entries) {
+        ZipFile zip();
+        foreach auto e in (entries) {
+            if (e.size() == 1) {
+                zip.addDirectory(e[0]);
+            } else if (e.size() == 2) {
+                zip.addText(e[0], e[1]);
+            } else {
+                zip.addSymlink(e[0], e[2]);
+            }
+        }
+        return zip.toData();
+    }
+
+    #! replaces bytes by others of the same size
+    private static binary patch(binary data, binary from, binary to) {
+        string hex = make_hex_string(data);
+        string f = make_hex_string(from);
+        string t = make_hex_string(to);
+        if (f.size() != t.size() || hex.find(f) < 0) {
+            throw "PATCH-ERROR", sprintf("cannot replace %y by %y", f, t);
+        }
+        return parse_hex_string(replace(hex, f, t));
+    }
+
+    private static list<string> names(binary data) {
+        return map $1.name, new ZipFile(data).entries();
+    }
+
+    #! nothing is written, and no directory is made, by any way through the archive
+    private refused(string what, binary data, *hash<ZipExtractOptions> opts, string err = "ZIP-SECURITY-ERROR") {
+        string dir = scene();
+        list<string> before = tree(dir);
+        hash<string, code> ways = {
+            "extractAll": sub (string dest) { new ZipFile(data).extractAll(dest, opts); },
+            "extractEntries": sub (string dest) { new ZipFile(data).extractEntries(dest, names(data), opts); },
+        };
+        foreach hash<auto> way in (ways.pairIterator()) {
+            assertThrows(err, way.value, dir + "/dest", what + ": " + way.key);
+            assertEq(before, tree(dir), what + ": " + way.key + ": nothing written");
+            assertThrows(err, way.value, dir + "/new", what + ": " + way.key + ", new directory");
+            assertEq(before, tree(dir), what + ": " + way.key + ": no directory made");
+        }
+    }
+
+    refusedEntryTest() {
+        hash<string, string> bad = {
+            "up": "../x.txt",
+            "up inside": "d/../../x.txt",
+            "up and back": "d/../x.txt",
+            "only up": "..",
+            "absolute": "/x.txt",
+            "backslash": "d\\x.txt",
+            "backslash up": "..\\x.txt",
+        };
+        foreach hash<auto> i in (bad.pairIterator()) {
+            # the refused entry is the last one
+            refused(i.key, archive((("a.txt", "a"), ("d/b.txt", "b"), ("new/",), (i.value, "x"))));
+            # a link that is skipped comes first
+            refused(i.key + " after a link", archive((("l", NOTHING, "a.txt"), ("a.txt", "a"), (i.value, "x"))));
+            refused(i.key + " after a link, links allowed",
+                archive((("l", NOTHING, "a.txt"), ("a.txt", "a"), (i.value, "x"))), Links);
+            # the refused entry is a link that would be skipped
+            refused(i.key + " as a link", archive((("a.txt", "a"), (i.value, NOTHING, "a.txt"))));
+        }
+
+        # names that cannot be made with the module
+        binary nul = binary("Placeh") + <00> + binary("lderName");
+        refused("NUL", patch(archive((("a.txt", "a"), (Placeholder, "x"))), binary(Placeholder), nul));
+        refused("NUL in a link", patch(archive((("a.txt", "a"), (Placeholder, NOTHING, "a.txt"))),
+            binary(Placeholder), nul), Links);
+        string dir = scene();
+        assertThrows("ZIP-SECURITY-ERROR", "without a name", \extractAll(), (raw_archive(("a.txt", "")), dir + "/dest"),
+            "empty name");
+        assertEq(("dest", "outside"), tree(dir), "empty name: nothing written");
+    }
+
+    conflictTest() {
+        # an entry below a link of the archive, in both orders
+        foreach string target in ("d", "a.txt", ".") {
+            refused("below a link to " + target, archive((("d/",), ("a.txt", "a"), ("l", NOTHING, target),
+                ("l/x.txt", "x"))), Links);
+            refused("link after an entry below it, to " + target, archive((("d/",), ("a.txt", "a"), ("l/x.txt", "x"),
+                ("l", NOTHING, target))), Links);
+        }
+        refused("directory below a link", archive((("d/",), ("l", NOTHING, "d"), ("l/n/",))), Links);
+        refused("link below a link", archive((("d/",), ("l", NOTHING, "d"), ("l/m", NOTHING, "x"))), Links);
+        refused("below a link with other names between", archive((("d/",), ("l", NOTHING, "d"), ("l-1", "a"),
+            ("l.txt", "a"), ("l/x.txt", "x"))), Links);
+        refused("below a link, other spelling", archive((("d/",), ("l", NOTHING, "d"), (".//l/./x.txt", "x"))), Links);
+
+        # a link and another entry of the same name
+        refused("link and file", archive((("d/",), ("l", NOTHING, "d"), ("l", "x"))), Links);
+        refused("file and link", archive((("d/",), ("l", "x"), ("l", NOTHING, "d"))), Links);
+        refused("link and directory", archive((("d/",), ("l", NOTHING, "d"), ("l/",))), Links);
+        refused("two links", archive((("d/",), ("l", NOTHING, "d"), ("l", NOTHING, "d"))), Links);
+        refused("link and file, other spelling", archive((("d/",), ("l", NOTHING, "d"), ("./l", "x"))), Links);
+
+        # a file that is a directory, too
+        foreach *hash<ZipExtractOptions> opts in ((NOTHING, Links)) {
+            refused("below a file", archive((("f", "x"), ("f/x.txt", "x"))), opts, "ZIP-ERROR");
+            refused("file and directory", archive((("f", "x"), ("f/",))), opts, "ZIP-ERROR");
+        }
+
+        # links are skipped by default: what is below their name is a normal file
+        string dir = scene();
+        hash<ZipExtractResult> h = extractAll(archive((("d/",), ("l", NOTHING, "d"), ("l/x.txt", "x"))),
+            dir + "/dest");
+        assertEq((dir + "/dest/l/x.txt",), h.extracted, "link skipped: extracted");
+        assertEq(("d", "l", "l/x.txt"), tree(dir + "/dest"), "link skipped: files");
+        assertFalse(is_link(dir + "/dest/l"), "link skipped: a directory is made");
+    }
+
+    linkTargetTest() {
+        foreach string target in ("..", "../x", "d/../../x", "/", "/x", "d/..", "d/../a.txt", "m/..", "./..") {
+            refused("target " + target, archive((("a.txt", "a"), ("d/",), ("m", NOTHING, "d"),
+                ("l", NOTHING, target))), Links);
+        }
+        # below the first level, the text of the target alone would stay inside
+        foreach string target in ("../d/..", "../m/..", "../m/../a.txt", "x/..") {
+            refused("target in a directory: " + target, archive((("a.txt", "a"), ("d/",), ("m", NOTHING, "d"),
+                ("s/l", NOTHING, target))), Links);
+        }
+        refused("target below", archive((("a.txt", "a"), ("s/t/l", NOTHING, "../../../x"))), Links);
+        refused("empty target", raw_archive(("a.txt", "l"), 0120777), Links);
+        # the place of the link counts, not its name in the archive
+        binary data = archive((("s/t/a.txt", "a"), ("s/t/l", NOTHING, "../t/a.txt")));
+        string dir = scene();
+        extractAll(data, dir + "/dest", Links);
+        assertEq("a", File::readTextFile(dir + "/dest/s/t/l"), "link in its directory");
+        refused("link without its directory", data,
+            <ZipExtractOptions>{"allow_symlinks": True, "preserve_paths": False});
+        refused("link without a prefix", data, <ZipExtractOptions>{"allow_symlinks": True, "strip_prefix": "s/t/"});
+        dir = scene();
+        extractAll(archive((("l", NOTHING, "../a.txt"), ("a.txt", "a"))), dir + "/dest",
+            <ZipExtractOptions>{"allow_symlinks": True, "add_prefix": "p"});
+        assertEq("../a.txt", readlink(dir + "/dest/p/l"), "link with a prefix");
+
+        refused("long target", archive((("a.txt", "a"), ("l", NOTHING, strmul("n/", 2500) + "x"))), Links);
+
+        # links of the archive to each other: a long way, one that is too long, and a circle
+        foreach int n in (40, 41) {
+            list<auto> chain = (("a.txt", "a"), ("s/l0", NOTHING, "../a.txt"));
+            for (int i = 1; i <= n; ++i) {
+                chain += (("s/l" + i, NOTHING, "l" + (i - 1)),);
+            }
+            if (n == 40) {
+                dir = scene();
+                assertEq(42, extractAll(archive(chain), dir + "/dest", Links).extracted_count, "links to links");
+                assertEq("a", File::readTextFile(dir + "/dest/s/l20"), "the way leads to the file");
+            } else {
+                refused("too many links", archive(chain), Links);
+            }
+        }
+        refused("circle", archive((("c1", NOTHING, "c2"), ("c2", NOTHING, "c1"))), Links);
+
+        # links with long targets to each other end at once
+        foreach string name in ("n/", "./n/") {
+            list<auto> chain = ();
+            for (int i = 0; i < 40; ++i) {
+                chain += (("l" + i, NOTHING, "l" + (i + 1) + "/" + strmul(name, 4000 / name.size()) + "x"),);
+            }
+            refused("long targets " + name, archive(chain), Links);
+        }
+
+        # short links up and down in deep directories: the way is limited, too; PATH_MAX is shorter on macOS
+        int deep_dirs = PlatformOS == "Darwin" ? 150 : 600;
+        foreach int n in (1, 3) {
+            string deep = strmul("d/", deep_dirs);
+            list<auto> chain = ();
+            chain += ((deep + "a", "a"),);
+            for (int i = 0; i <= n; ++i) {
+                chain += ((deep + "l" + i, NOTHING, strmul("../", deep_dirs) + deep + (i == n ? "a" : "l" + (i + 1))),);
+            }
+            if (n == 1) {
+                assertEq(3, extractAll(archive(chain), scene() + "/dest", Links).extracted_count, "a long way");
+            } else {
+                refused("a way that is too long", archive(chain), Links);
+            }
+        }
+
+        # slashes only: the way is short
+        dir = scene();
+        extractAll(archive((("d/x", "x"), ("l", NOTHING, "d" + strmul("/", 900) + "x"))), dir + "/dest", Links);
+        assertTrue(is_link(dir + "/dest/l"), "many slashes");
+
+        # a size in the archive that no target has
+        foreach int size in (4096, 65534, 0x7fffffff, 0xfffffffe) {
+            assertThrows("ZIP-SECURITY-ERROR", "too long", \extractAll(), (raw_archive(("a.txt", "l"), 0120777, size),
+                scene() + "/dest", Links), sprintf("size of the target %d", size));
+        }
+
+        refused("links to links", archive((("s/a", NOTHING, "../b"), ("b", NOTHING, "c"),
+            ("c", NOTHING, "../x"))), Links);
+
+        # targets that are all right
+        dir = scene();
+        hash<ZipExtractResult> h = extractAll(archive((
+            ("d/a.txt", "a"), ("s/up", NOTHING, "../d/a.txt"), ("s/dir", NOTHING, "../d"),
+            ("dot", NOTHING, "./d/./a.txt"),
+            ("later", NOTHING, "e/b.txt"), ("e/b.txt", "b"), ("none", NOTHING, "not/there"), ("s/top", NOTHING, ".."),
+        )), dir + "/dest", Links);
+        assertEq(8, h.extracted_count, "all made");
+        assertEq("a", File::readTextFile(dir + "/dest/s/up"), "link up and down");
+        assertEq("a", File::readTextFile(dir + "/dest/s/dir/a.txt"), "link to a directory");
+        assertEq("a", File::readTextFile(dir + "/dest/dot"), "link with dots");
+        assertEq("b", File::readTextFile(dir + "/dest/later"), "link to a later entry");
+        assertEq("not/there", readlink(dir + "/dest/none"), "link to nothing");
+        assertEq("..", readlink(dir + "/dest/s/top"), "link to the destination");
+    }
+
+    existingLinkTest() {
+        # a directory of the destination that is a link to another place
+        foreach hash<auto> i in ({"to another directory": "../outside", "absolute": NOTHING, "to nothing": "gone",
+                "to a directory not there yet": "../outside/new", "to itself": "l"}.pairIterator()) {
+            foreach *hash<ZipExtractOptions> opts in ((NOTHING, LinksOver)) {
+                string dir = scene();
+                symlink(i.value ?? (dir + "/outside"), dir + "/dest/l");
+                list<string> before = tree(dir);
+                foreach string name in ("l/x.txt", "l/n/x.txt", "l/n/") {
+                    binary data = name =~ /\/$/ ? archive((("a.txt", "a"), (name,)))
+                        : archive((("a.txt", "a"), (name, "x")));
+                    assertThrows("ZIP-SECURITY-ERROR", "symbolic link", \extractAll(), (data, dir + "/dest", opts),
+                        i.key + ": " + name);
+                    assertThrows("ZIP-SECURITY-ERROR", "symbolic link", \extractEntries(), (data, dir + "/dest", opts),
+                        i.key + ": " + name + " by name");
+                    assertEq(before, tree(dir), i.key + ": " + name + ": nothing written");
+                }
+            }
+        }
+
+        # a link of the archive to such a link
+        {
+            string dir = scene();
+            symlink("../outside", dir + "/dest/out");
+            symlink("../outside/new", dir + "/dest/gone");
+            list<string> before = tree(dir);
+            foreach string target in ("out", "out/x", "./out/x/y", "gone") {
+                assertThrows("ZIP-SECURITY-ERROR", "outside", \extractAll(),
+                    (archive((("a.txt", "a"), ("l", NOTHING, target))), dir + "/dest", Links), "link to " + target);
+            }
+            assertEq(before, tree(dir), "link to a link: nothing written");
+        }
+
+        # the same if the archive has an entry in the place of the old link: without "overwrite", the old link stays
+        foreach *hash<ZipExtractOptions> opts in ((Links, LinksOver)) {
+            foreach string old in ("../outside", "../outside/new", "/") {
+                string dir = scene();
+                symlink(old, dir + "/dest/x");
+                list<string> before = tree(dir);
+                foreach list<auto> entry in ((("x", "x"), ("x", NOTHING, "d"), ("x", NOTHING, old + "/"))) {
+                    foreach string target in ("x", "x/secret") {
+                        assertThrows("ZIP-SECURITY-ERROR", \extractAll(), (archive((("d/",), entry,
+                            ("y", NOTHING, target))), dir + "/dest", opts),
+                            sprintf("%y, %y to %y", old, entry, target));
+                        assertEq(before, tree(dir), sprintf("%y, %y to %y: nothing written", old, entry, target));
+                        assertEq(old, readlink(dir + "/dest/x"), "old link unchanged");
+                    }
+                }
+            }
+        }
+
+        # the same through another link of the archive, new or from an earlier call, or through an old link inside
+        foreach *hash<ZipExtractOptions> opts in ((Links, LinksOver)) {
+            foreach string x in ("new", "same", "inside") {
+                string dir = scene();
+                mkdir(dir + "/dest/d");
+                symlink("../../outside", dir + "/dest/d/out");
+                if (x != "new") {
+                    symlink("d", dir + "/dest/x");
+                }
+                list<string> before = tree(dir);
+                foreach string target in ("x/out", "x/out/secret", "z/out") {
+                    list<auto> entries = (("z", NOTHING, "x"), ("y", NOTHING, target));
+                    if (x != "inside") {
+                        entries = (("x", NOTHING, "d"),) + entries;
+                    }
+                    assertThrows("ZIP-SECURITY-ERROR", "outside", \extractAll(),
+                        (archive(entries), dir + "/dest", opts), x + ": to " + target);
+                    assertEq(before, tree(dir), x + ": to " + target + ": nothing written");
+                }
+            }
+        }
+
+        # with an old link and an entry in its place, the old one counts without "overwrite", and both with it
+        foreach hash<auto> i in (({"old": "clean", "new": "d"}, {"old": "d", "new": "clean"})) {
+            foreach hash<auto> opt in ({"overwrite": LinksOver, "keep": Links}.pairIterator()) {
+                string dir = scene();
+                mkdir(dir + "/dest/d");
+                mkdir(dir + "/dest/clean");
+                symlink("../../outside", dir + "/dest/d/out");
+                symlink(i.old, dir + "/dest/x");
+                binary data = archive((("x", NOTHING, i."new"), ("y", NOTHING, "x/out")));
+                string what = sprintf("%s to %s, %s", i.old, i."new", opt.key);
+                if (opt.key == "overwrite" || i.old == "d") {
+                    assertThrows("ZIP-SECURITY-ERROR", "outside", \extractAll(), (data, dir + "/dest", opt.value),
+                        what);
+                    assertFalse(is_link(dir + "/dest/y"), what + ": nothing written");
+                } else {
+                    extractAll(data, dir + "/dest", opt.value);
+                    assertEq("x/out", readlink(dir + "/dest/y"), what);
+                }
+            }
+        }
+
+        # what is there and what the archive has, together on one way; "out" links lead outside
+        foreach hash<auto> i in ((
+            # a directory in the place of a link of the archive
+            {"dirs": ("x", "clean"), "links": {"x/out": "../../outside"},
+                "entries": (("x", NOTHING, "clean"), ("y", NOTHING, "x/out")), "refused": ("keep", "overwrite"),
+                "overwrite": "ZIP-ERROR"},
+            # an old link leads through an old link that is replaced
+            {"dirs": ("d", "e"), "links": {"e/out": "../../outside", "q": "d", "x": "q"},
+                "entries": (("q", NOTHING, "e"), ("y", NOTHING, "x/out")), "refused": ("overwrite",)},
+            {"dirs": ("d", "clean", "q"), "links": {"q/out": "../../outside", "d/l": "../clean", "x": "d/l"},
+                "entries": (("d/l", NOTHING, "../q"), ("y", NOTHING, "x/out")), "refused": ("overwrite",)},
+            # an old link leads to a file that is replaced by a link
+            {"dirs": ("e",), "files": ("f",), "links": {"e/out": "../../outside", "x": "f"},
+                "entries": (("f", NOTHING, "e"), ("y", NOTHING, "x/out")), "refused": ("overwrite",)},
+            # an entry between that cannot be read: the old link stays
+            {"dirs": ("d", "clean"), "links": {"d/out": "../../outside", "x": "d"},
+                "entries": (("y", NOTHING, "x/out"), ("b", "content"), ("x", NOTHING, "clean")),
+                "refused": ("keep", "overwrite")},
+            # an old link above the destination, also if it comes back
+            {"links": {"x": "../dest"}, "entries": (("y", NOTHING, "x"),), "refused": ("keep", "overwrite")},
+            # absolute old links
+            {"dirs": ("d",), "links": {"x": "DEST/d"}, "entries": (("y", NOTHING, "x/f"),), "refused": ()},
+            {"dirs": ("d",), "links": {"d/out": "../../outside", "x": "DEST/d"},
+                "entries": (("y", NOTHING, "x/out"),), "refused": ("keep", "overwrite")},
+            {"dirs": ("d",), "links": {"x": "DEST/d/../../outside"}, "entries": (("y", NOTHING, "x"),),
+                "refused": ("keep", "overwrite")},
+            {"links": {"x": "DESTINATION"}, "entries": (("y", NOTHING, "x"),), "refused": ("keep", "overwrite")},
+            # an old link to nothing in the destination
+            {"links": {"x": "v1"}, "entries": (("v2/bin/f", "f"), ("x", NOTHING, "v2"), ("y", NOTHING, "x/bin")),
+                "refused": ()},
+            # old links in a circle
+            {"links": {"x": "z", "z": "x"}, "entries": (("y", NOTHING, "x"),), "refused": ("keep", "overwrite")},
+        )) {
+            foreach hash<auto> opt in ({"overwrite": LinksOver, "keep": Links}.pairIterator()) {
+                string dir = scene();
+                map mkdir(dir + "/dest/" + $1), i.dirs;
+                map write_file(dir + "/dest/" + $1, "old"), i.files;
+                map symlink(replace($1.value, "DEST", dir + "/dest"), dir + "/dest/" + $1.key), i.links.pairIterator();
+                list<string> before = tree(dir);
+                string what = sprintf("%y with %y, %s", i.links, i.entries, opt.key);
+                if (inlist(opt.key, i.refused)) {
+                    assertThrows(i{opt.key} ?? "ZIP-SECURITY-ERROR", \extractAll(),
+                        (archive(i.entries), dir + "/dest", opt.value), what);
+                    assertEq(before, tree(dir), what + ": nothing written");
+                    map assertTrue(is_link(dir + "/dest/" + $1), what + ": old link kept"), keys i.links;
+                } else {
+                    extractAll(archive(i.entries), dir + "/dest", opt.value);
+                    assertTrue(is_link(dir + "/dest/y"), what);
+                }
+            }
+        }
+
+        # a link of the archive below an old link
+        {
+            string dir = scene();
+            mkdir(dir + "/dest/d");
+            mkdir(dir + "/dest/q");
+            symlink("../../outside", dir + "/dest/q/out");
+            symlink("d", dir + "/dest/x");
+            list<string> before = tree(dir);
+            assertThrows("ZIP-SECURITY-ERROR", "outside", \extractAll(), (archive((("d/l", NOTHING, "../q"),
+                ("y", NOTHING, "x/l/out"))), dir + "/dest", Links), "link below an old link");
+            assertEq(before, tree(dir), "link below an old link: nothing written");
+        }
+
+        # an archive with links can be extracted again, also with links to nothing
+        {
+            string dir = scene();
+            binary data = archive((("d/a.txt", "a"), ("l", NOTHING, "d"), ("m", NOTHING, "l/a.txt"),
+                ("none", NOTHING, "not/there"), ("n", NOTHING, "none")));
+            assertEq(5, extractAll(data, dir + "/dest", Links).extracted_count, "first call");
+            assertEq(5, extractAll(data, dir + "/dest", Links).skipped_count, "second call: all skipped");
+            assertEq(5, extractAll(data, dir + "/dest", LinksOver).extracted_count, "third call: all replaced");
+            assertEq("a", File::readTextFile(dir + "/dest/m"), "the links lead to the file");
+        }
+
+        # a link to a directory of the destination is followed, and what is below it is one place
+        {
+            string dir = scene();
+            mkdir(dir + "/dest/in");
+            symlink("in", dir + "/dest/l");
+            hash<ZipExtractResult> h = extractAll(archive((("l/x.txt", "x"), ("l/n/y.txt", "y"))), dir + "/dest");
+            assertEq((dir + "/dest/l/x.txt", dir + "/dest/l/n/y.txt"), h.extracted, "link inside: extracted");
+            assertEq(("in", "in/n", "in/n/y.txt", "in/x.txt", "l"), tree(dir + "/dest"), "link inside: files");
+            assertThrows("ZIP-SECURITY-ERROR", "same place", \extractAll(), (archive((("in/z", "z"),
+                ("l/z", NOTHING, "x.txt"))), dir + "/dest", Links), "one place with two names");
+            assertFalse(is_file(dir + "/dest/in/z"), "one place with two names: nothing written");
+        }
+
+        # the destination itself can be a link
+        {
+            string dir = scene();
+            symlink("dest", dir + "/link");
+            hash<ZipExtractResult> h = extractAll(archive((("d/x.txt", "x"),)), dir + "/link");
+            assertEq((dir + "/link/d/x.txt",), h.extracted, "destination by a link: extracted");
+            assertEq("x", File::readTextFile(dir + "/dest/d/x.txt"), "destination by a link: file");
+        }
+
+        # a link in the place of the file is never followed
+        foreach string target in ("../outside/f.txt", "../outside/gone.txt") {
+            string dir = scene();
+            write_file(dir + "/outside/f.txt", "old");
+            symlink(target, dir + "/dest/x.txt");
+            binary data = archive((("x.txt", "new"),));
+            hash<ZipExtractResult> h = extractAll(data, dir + "/dest");
+            assertEq((dir + "/dest/x.txt",), h.skipped, target + ": skipped");
+            assertEq(target, readlink(dir + "/dest/x.txt"), target + ": link kept");
+            h = extractAll(data, dir + "/dest", <ZipExtractOptions>{"overwrite": True});
+            assertEq((dir + "/dest/x.txt",), h.extracted, target + ": extracted");
+            assertFalse(is_link(dir + "/dest/x.txt"), target + ": link replaced");
+            assertEq("new", File::readTextFile(dir + "/dest/x.txt"), target + ": content");
+            assertEq(("f.txt",), tree(dir + "/outside"), target + ": no other file");
+            assertEq("old", File::readTextFile(dir + "/outside/f.txt"), target + ": other file unchanged");
+        }
+    }
+
+    existingFileTest() {
+        string dir = scene();
+        mkdir(dir + "/dest/d");
+        write_file(dir + "/dest/f", "old");
+        list<string> before = tree(dir);
+        assertThrows("ZIP-ERROR", "is not a directory", \extractAll(), (archive((("a", "a"), ("f/x", "x"))),
+            dir + "/dest", LinksOver), "below a file");
+        assertThrows("ZIP-ERROR", "is not a file", \extractAll(), (archive((("a", "a"), ("d", "x"))), dir + "/dest",
+            LinksOver), "file for a directory");
+        assertThrows("ZIP-ERROR", "is not a file", \extractAll(), (archive((("a", "a"), ("d", NOTHING, "a"))),
+            dir + "/dest", LinksOver), "link for a directory");
+        assertThrows("ZIP-ERROR", \extractAll(), (archive((("a", "a"),)), dir + "/dest/f"), "destination is a file");
+        assertEq(before, tree(dir), "nothing written");
+        assertEq("old", File::readTextFile(dir + "/dest/f"), "file unchanged");
+
+        # a directory that only lets files be made in it is enough
+        chmod(dir + "/dest/d", 0300);
+        extractAll(archive((("x", "x"), ("n/y", "y"))), dir + "/dest/d");
+        chmod(dir + "/dest/d", 0700);
+        assertEq(("n", "n/y", "x"), tree(dir + "/dest/d"), "directory without the right to read");
+
+        # paths that nobody could open
+        foreach string long in (strmul("n", 256), strmul("n", 256) + "/x", strmul("dir/", 1100) + "x") {
+            assertThrows("ZIP-ERROR", "too long", \extractAll(), (archive((("a", "a"), (long, "x"))), dir + "/new"),
+                sprintf("%d characters", long.size()));
+            assertFalse(is_dir(dir + "/new"), sprintf("%d characters: nothing written", long.size()));
+        }
+        extractAll(archive(((strmul("n", 255), "x"),)), dir + "/long");
+        assertEq((strmul("n", 255),), tree(dir + "/long"), "the longest name");
+
+        # links and files are handled in the same way
+        binary data = archive((("a", "a"), ("f", NOTHING, "a")));
+        hash<ZipExtractResult> h = extractAll(data, dir + "/dest", Links);
+        assertEq((dir + "/dest/f",), h.skipped, "link skipped");
+        assertEq("old", File::readTextFile(dir + "/dest/f"), "file kept");
+        h = extractAll(data, dir + "/dest", LinksOver);
+        assertEq((), h.skipped, "nothing skipped");
+        assertEq("a", readlink(dir + "/dest/f"), "file replaced by the link");
+
+        # an archive without entries to extract makes no directory
+        h = extractAll(archive((("l", NOTHING, "a"),)), dir + "/new");
+        assertEq(0, h.extracted_count + h.skipped_count, "only links: no file");
+        assertFalse(is_dir(dir + "/new"), "only links: no directory");
+        # directories are made with all parents, and are not in the result
+        h = extractAll(archive((("p/q/",),)), dir + "/new/n");
+        assertEq(0, h.extracted_count + h.skipped_count, "only a directory: no file");
+        assertTrue(is_dir(dir + "/new/n/p/q"), "only a directory: made");
+    }
+
+    sameNameTest() {
+        binary data = archive((("x.txt", "1"), ("./x.txt", "2"), ("x.txt", "3")));
+        string dir = scene();
+        hash<ZipExtractResult> h = extractAll(data, dir + "/dest");
+        assertEq((dir + "/dest/x.txt",), h.extracted, "the first one is extracted");
+        assertEq((dir + "/dest/./x.txt", dir + "/dest/x.txt"), h.skipped, "the others are skipped");
+        assertEq("1", File::readTextFile(dir + "/dest/x.txt"), "content of the first one");
+        h = extractAll(data, dir + "/dest", <ZipExtractOptions>{"overwrite": True});
+        assertEq(3, h.extracted_count, "all are extracted");
+        assertEq("3", File::readTextFile(dir + "/dest/x.txt"), "content of the last one");
+    }
+
+    optionTest() {
+        binary data = archive((("a.txt", "a"), ("s/b.txt", "b")));
+        foreach string prefix in ("..", "../outside", "p/../..", "/outside", "p\\q") {
+            refused("prefix " + prefix, data, <ZipExtractOptions>{"add_prefix": prefix});
+        }
+        # a name can become another one
+        refused("rest of a name", archive((("a.txt", "a"), ("s//x.txt", "x"), ("s///y.txt", "y"))),
+            <ZipExtractOptions>{"strip_prefix": "s"});
+
+        string dir = scene();
+        symlink("../outside", dir + "/dest/l");
+        assertThrows("ZIP-SECURITY-ERROR", "symbolic link", \extractAll(), (data, dir + "/dest",
+            <ZipExtractOptions>{"add_prefix": "l"}), "prefix is a link");
+        assertEq((), tree(dir + "/outside"), "prefix is a link: nothing written");
+
+        # an entry that is not asked for is not looked at
+        list<string> l = new ZipFile(archive((("a.txt", "a"), ("../x.txt", "x"), ("l", NOTHING, "/"))))
+            .extractEntries(dir + "/dest", ("a.txt", "not there"), Links);
+        assertEq((dir + "/dest/a.txt",), l, "only the asked entry");
+        l = new ZipFile(archive((("a.txt", "a"), ("s/", ), ("s/b.txt", "b"))))
+            .extractEntries(dir + "/dest", ("a.txt", "s/", "s/b.txt"),
+                <ZipExtractOptions>{"strip_prefix": "s/", "add_prefix": "p/q/"});
+        assertEq((dir + "/dest/p/q/a.txt", dir + "/dest/p/q/b.txt"), l, "paths with both prefixes");
+    }
+
+    oneEntryTest() {
+        string dir = scene();
+        ZipFile zip(archive((("a.txt", "a"), ("../x.txt", "x"), ("d\\x.txt", "x"), ("l", NOTHING, "a.txt"))));
+        assertThrows("ZIP-SECURITY-ERROR", \zip.extractEntry(), ("../x.txt", dir + "/dest/x"), "up");
+        assertThrows("ZIP-SECURITY-ERROR", \zip.extractEntry(), ("d\\x.txt", dir + "/dest/x"), "backslash");
+        assertThrows("ZIP-SECURITY-ERROR", "symbolic link", \zip.extractEntry(), ("l", dir + "/dest/x"), "link");
+        assertEq((), tree(dir + "/dest"), "nothing written");
+        zip.extractEntry("a.txt", dir + "/dest/x");
+        assertEq("a", File::readTextFile(dir + "/dest/x"), "file");
+
+        # new directories, and what is there already
+        zip.extractEntry("a.txt", dir + "/dest/n/m/x");
+        assertEq("a", File::readTextFile(dir + "/dest/n/m/x"), "directories are made");
+        write_file(dir + "/outside/f", "old");
+        symlink("../outside/f", dir + "/dest/link");
+        zip.extractEntry("a.txt", dir + "/dest/link");
+        assertFalse(is_link(dir + "/dest/link"), "a link is replaced");
+        assertEq("a", File::readTextFile(dir + "/dest/link"), "a link is replaced: content");
+        assertEq("old", File::readTextFile(dir + "/outside/f"), "a link is not followed");
+        symlink("../outside", dir + "/dest/out");
+        zip.extractEntry("a.txt", dir + "/dest/out/x");
+        assertEq("a", File::readTextFile(dir + "/outside/x"), "the directories of the path are the caller's");
+        foreach string path in (dir + "/dest/n", dir + "/dest/n/", dir + "/dest/n/..", "/dev/null") {
+            assertThrows("ZIP-ERROR", \zip.extractEntry(), ("a.txt", path), path);
+        }
+        assertEq(("m", "m/x"), tree(dir + "/dest/n"), "nothing removed");
+        # directly below "/", which only some users may write to
+        string top = sprintf("/zip_check_%d.txt", getpid());
+        try {
+            zip.extractEntry("a.txt", top);
+            on_exit unlink(top);
+            assertEq("a", File::readTextFile(top), "below /");
+        } catch (hash<ExceptionInfo> ex) {
+            assertRegex("ermission denied|ead-only", ex.desc, "below /: refused by the system only");
+        }
+
+        # something that is no file is not removed
+        assertEq(0, system("mkfifo " + dir + "/dest/pipe"), "a named pipe");
+        assertThrows("ZIP-ERROR", "is not a file", \zip.extractEntry(), ("a.txt", dir + "/dest/pipe"),
+            "to a named pipe");
+        assertEq("FIFO", hlstat(dir + "/dest/pipe").type, "the named pipe stays");
+
+        # the same permissions as by the other methods, and directories
+        zip = new ZipFile(raw_archive(("d/", "run"), 0106755));
+        zip.extractEntry("run", dir + "/dest/run");
+        assertEq(0755, hstat(dir + "/dest/run").mode & 07777, "permissions without the user of the file");
+        zip.extractEntry("d/", dir + "/dest/new/d");
+        assertEq((), tree(dir + "/dest/new/d"), "a directory");
+    }
+
+    callbackTest() {
+        binary data = archive((("a.txt", "a"), ("d/b.txt", "b"), ("d/c.txt", "c"), ("d/n/e.txt", "e")));
+
+        # it is called for each entry before it is made, and can use the archive
+        {
+            string dir = scene();
+            ZipFile zip(data);
+            list<string> called = ();
+            zip.extractAll(dir + "/dest", <ZipExtractOptions>{"entry_callback": sub (string name) {
+                called += name;
+                assertFalse(is_file(dir + "/dest/" + name), name + ": not made yet");
+                assertEq("c", zip.readText("d/c.txt"), name + ": archive is used");
+            }});
+            assertEq(("a.txt", "d/b.txt", "d/c.txt", "d/n/e.txt"), called, "called for each entry");
+            assertEq(("a", "b", "c", "e"),
+                (map File::readTextFile(dir + "/dest/" + $1), called), "each file has its content");
+        }
+
+        # an exception ends the call
+        {
+            string dir = scene();
+            assertThrows("STOP", \extractAll(), (data, dir + "/dest", <ZipExtractOptions>{
+                "entry_callback": sub (string name) { if (name == "d/c.txt") { throw "STOP"; } },
+            }), "exception");
+            assertEq(("a.txt", "d", "d/b.txt"), tree(dir + "/dest"), "exception: no entry after it");
+            assertThrows("STOP", \extractAll(), (data, dir + "/new", <ZipExtractOptions>{
+                "entry_callback": sub (string name) { if (name == "d/n/e.txt") { throw "STOP"; } },
+            }), "exception before a directory");
+            assertFalse(is_dir(dir + "/new/d/n"), "exception: no directory for the entry");
+        }
+
+        # a request to stop, too
+        {
+            string dir = scene();
+            assertThrows("THREAD-CANCELLED", sub () {
+                CancellationScope scope();
+                extractAll(data, dir + "/dest", <ZipExtractOptions>{
+                    "entry_callback": sub (string name) { if (name == "d/b.txt") { scope.cancel(); } },
+                });
+            }, NOTHING, "cancelled");
+            assertFalse(is_file(dir + "/dest/d/c.txt"), "cancelled: no entry after it");
+        }
+
+        # a directory that becomes a link after the check is not followed
+        foreach string name in ("d/c.txt", "d/n/e.txt") {
+            string dir = scene();
+            assertThrows("ZIP-ERROR", \extractAll(), (data, dir + "/dest", <ZipExtractOptions>{
+                "entry_callback": sub (string n) {
+                    if (n == name) {
+                        remove_tree(dir + "/dest/d");
+                        symlink("../outside", dir + "/dest/d");
+                    }
+                },
+            }), name + ": directory exchanged");
+            assertEq((), tree(dir + "/outside"), name + ": directory exchanged: nothing written there");
+        }
+        # neither is a link that is made in the place of the file
+        {
+            string dir = scene();
+            hash<ZipExtractResult> h = extractAll(data, dir + "/dest", <ZipExtractOptions>{
+                "entry_callback": sub (string n) {
+                    if (n == "d/b.txt") {
+                        mkdir(dir + "/dest/d");
+                        symlink("../../outside/x", dir + "/dest/d/b.txt");
+                    }
+                },
+            });
+            assertEq((dir + "/dest/d/b.txt",), h.skipped, "file exchanged: skipped");
+            assertEq((), tree(dir + "/outside"), "file exchanged: nothing written there");
+        }
+    }
+
+    contentTest() {
+        string dir = scene();
+        # the rights of the owner of the archive are not given to others
+        extractAll(raw_archive(("run", "read"), 0104755), dir + "/dest");
+        assertEq(0100644 & 0777, hstat(dir + "/dest/run").mode & 0777, "normal file");
+        assertEq(0755, hstat(dir + "/dest/read").mode & 07777, "permissions without the user of the file");
+
+        assertEq("1980", hstat(dir + "/dest/read").mtime.format("YYYY"), "time of the entry");
+
+        # a large file
+        binary big = get_random_bytes(300000);
+        {
+            ZipFile zip();
+            zip.add("big", big);
+            extractAll(zip.toData(), dir + "/dest");
+        }
+        assertEq(big, File::readBinaryFile(dir + "/dest/big"), "large file");
+
+        # a file with a wrong checksum does not stay
+        ZipFile zip();
+        zip.addText("a.txt", "a");
+        zip.addText("b.txt", "the content", NOTHING, <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        zip.addText("c.txt", "c");
+        binary data = patch(zip.toData(), binary("the content"), binary("the c0ntent"));
+        assertThrows("ZIP-ERROR", \extractAll(), (data, dir + "/new"), "wrong checksum");
+        assertEq(("a.txt",), tree(dir + "/new"), "wrong checksum: no part of the file");
+    }
+
+    passwordTest() {
+        string dir = scene();
+        ZipFile zip();
+        zip.addText("open.txt", "open");
+        zip.addText("secret.txt", "secret", NOTHING, <ZipAddOptions>{"password": "invented"});
+        ZipFile archive(zip.toData());
+        assertThrows("ZIP-PASSWORD-ERROR", \archive.extractAll(), (dir + "/new",), "no password");
+        assertFalse(is_dir(dir + "/new"), "no password: no directory");
+        assertThrows("ZIP-PASSWORD-ERROR", \archive.extractAll(), (dir + "/dest",
+            <ZipExtractOptions>{"password": "other"}), "other password");
+        assertFalse(is_file(dir + "/dest/secret.txt"), "other password: no file");
+        archive.extractAll(dir + "/dest", <ZipExtractOptions>{"password": "invented"});
+        assertEq("secret", File::readTextFile(dir + "/dest/secret.txt"), "password");
+        assertThrows("ZIP-PASSWORD-ERROR", \archive.readText(), ("secret.txt",), "the password is not kept");
+        archive.verify(<ZipExtractOptions>{"password": "invented"});
+        assertThrows("ZIP-PASSWORD-ERROR", \archive.readText(), ("secret.txt",), "nor by verify()");
+        assertEq("open", archive.readText("open.txt"), "entry without a password");
+
+        # one entry, with the password of the object
+        archive.setPassword("other");
+        assertThrows("ZIP-PASSWORD-ERROR", \archive.extractEntry(), ("secret.txt", dir + "/dest/one"),
+            "one entry, other password");
+        assertFalse(is_file(dir + "/dest/one"), "one entry, other password: no file");
+        archive.setPassword("invented");
+        archive.extractEntry("secret.txt", dir + "/dest/one");
+        assertEq("secret", File::readTextFile(dir + "/dest/one"), "one entry");
+    }
+
+    sandboxTest() {
+        string dir = scene();
+        mkdir(dir + "/dest/closed");
+        Program p(PO_NEW_STYLE | PO_STRICT_ARGS | PO_REQUIRE_TYPES);
+        p.loadModule("zip");
+        p.parse("
+            auto sub run_extract(binary data, string dest) {
+                return new ZipFile(data).extractAll(dest, <ZipExtractOptions>{'allow_symlinks': True}).extracted;
+            }", "sandbox");
+        SandboxManager sm();
+        sm.setFilesystemSandboxRoot(dir + "/dest");
+        sm.addFilesystemDeniedPath(dir + "/dest/closed");
+        p.setSandboxManager(sm);
+
+        assertEq((dir + "/dest/d/x.txt", dir + "/dest/l"), p.callFunction("run_extract",
+            archive((("d/x.txt", "x"), ("l", NOTHING, "d/x.txt"))), dir + "/dest"), "in the sandbox");
+        list<string> before = tree(dir);
+        assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(),
+            ("run_extract", archive((("a", "a"),)), dir + "/outside"), "other destination");
+        assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(),
+            ("run_extract", archive((("a", "a"), ("closed/x", "x"))), dir + "/dest"), "denied directory");
+        symlink("closed", dir + "/dest/in");
+        assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(),
+            ("run_extract", archive((("a", "a"), ("in/x", "x"))), dir + "/dest"), "denied directory by a link");
+        symlink("../outside", dir + "/dest/out");
+        assertThrows("ZIP-SECURITY-ERROR", \p.callFunction(), ("run_extract", archive((("a", "a"), ("out/x", "x"))),
+            dir + "/dest"), "link out of the sandbox");
+        unlink(dir + "/dest/in");
+        unlink(dir + "/dest/out");
+        assertEq(before, tree(dir), "nothing written");
+    }
+
+    private static hash<ZipExtractResult> extractAll(binary data, string dest, *hash<ZipExtractOptions> opts) {
+        return new ZipFile(data).extractAll(dest, opts);
+    }
+
+    private static list<string> extractEntries(binary data, string dest, *hash<ZipExtractOptions> opts) {
+        return new ZipFile(data).extractEntries(dest, names(data), opts);
+    }
+
+    #! an archive with files without content; the last one has the given mode
+    private static binary raw_archive(list<string> names, int mode = 0100644, int size = 0) {
+        binary data;
+        binary dir;
+        foreach string name in (names) {
+            int offset = data.size();
+            # flags, method, time, date, checksum, sizes, size of the name, size of the extra field
+            binary common = <0000000000002100> + (0).encodeLsb(4) + (0).encodeLsb(4)
+                + ($# == names.size() - 1 ? size : 0).encodeLsb(4)
+                + (name.size()).encodeLsb(2) + (0).encodeLsb(2);
+            data += <504b03041400> + common + binary(name);
+            # made by UNIX; size of the comment, disk, internal attributes; external attributes, offset
+            dir += <504b010214031400> + common + (0).encodeLsb(2) + (0).encodeLsb(2) + (0).encodeLsb(2)
+                + (($# == names.size() - 1 ? mode : 0100644) << 16).encodeLsb(4) + (offset).encodeLsb(4) + binary(name);
+        }
+        return data + dir + <504b050600000000> + (names.size()).encodeLsb(2) + (names.size()).encodeLsb(2)
+            + (dir.size()).encodeLsb(4) + (data.size()).encodeLsb(4) + (0).encodeLsb(2);
+    }
+}

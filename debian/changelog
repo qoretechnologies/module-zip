@@ -1,3 +1,10 @@
+qore-zip-module (1.2.0~git20261227.1+ds-0qore1~ubuntu26.04) UNRELEASED; urgency=medium
+
+  * New upstream version 1.2.0: all entries of an archive are checked before
+    the first one is written.
+
+ -- David Nichols <david@qore.org>  Sun, 27 Dec 2026 14:00:00 +0000
+
 qore-zip-module (1.0.0~git20260928.1+ds-0qore2~ubuntu26.04) UNRELEASED; urgency=medium
 
   * Allow valid Qore source-fallback diagnostics in compiler autopkgtests

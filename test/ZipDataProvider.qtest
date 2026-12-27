@@ -56,6 +56,7 @@ public class ZipDataProviderTest inherits QUnit::Test {
         addTestCase("Compression tests", \compressionTest());
         addTestCase("Create archive action tests", \createArchiveActionTest());
         addTestCase("Extract archive action tests", \extractArchiveActionTest());
+        addTestCase("Extract archive action: checked first", \extractCheckedFirstTest());
         addTestCase("List archive action tests", \listArchiveActionTest());
         addTestCase("Archive info action tests", \archiveInfoActionTest());
         addTestCase("Add files action tests", \addFilesActionTest());
@@ -525,6 +526,31 @@ public class ZipDataProviderTest inherits QUnit::Test {
     }
 
     # ==================== Extract Archive Action Tests ====================
+
+    # all entries are checked before the first one is written
+    extractCheckedFirstTest() {
+        AbstractDataProvider dp = new ZipDataProvider().getChildProviderEx("archive").getChildProviderEx("extract");
+        ZipFile zip();
+        zip.addSymlink("link", "a.txt");
+        zip.addText("a.txt", "a");
+        zip.addText("../dp_checked.txt", "x");
+        binary data = zip.toData();
+        string dir = testDir + "/dp_checked";
+        foreach hash<auto> opts in ({}, {"allow_symlinks": True}, {"include_patterns": ("*",)},
+                {"include_patterns": ("**",), "allow_symlinks": True}) {
+            assertThrows("ZIP-SECURITY-ERROR", "path traversal", \dp.doRequest(),
+                ({"data": data, "destination": dir} + opts,), sprintf("refused with %y", opts));
+            assertFalse(is_dir(dir), sprintf("no directory with %y", opts));
+            assertFalse(is_file(testDir + "/dp_checked.txt"), sprintf("no file beside it with %y", opts));
+        }
+
+        zip = new ZipFile();
+        zip.addSymlink("link", "a.txt");
+        zip.addText("a.txt", "a");
+        hash<auto> response = dp.doRequest({"data": zip.toData(), "destination": dir});
+        assertEq((dir + "/a.txt",), response.extracted_files, "a link is skipped");
+        assertFalse(is_link(dir + "/link"), "no link is made");
+    }
 
     extractArchiveActionTest() {
         # Create test archive first
