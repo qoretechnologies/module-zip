@@ -745,9 +745,9 @@ ZipFile::recompress("secrets.zip", ZIP_CM_DEFLATE, 6, "secret", ZIP_EM_TRAD_PKWA
 static hash<auto> ZipFile::recompress(string archive_path, int compression_method,
     *int compression_level, *string password, *int encryption_method) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     return QoreZipFile::recompress(archive_path->c_str(), (int16_t)compression_method,
-        compression_level ? (int16_t)compression_level : MZ_COMPRESS_LEVEL_DEFAULT,
+        get_param_value(args, 2).isNothing() ? MZ_COMPRESS_LEVEL_DEFAULT : (int16_t)compression_level,
         password ? password->c_str() : nullptr,
-        encryption_method ? (int)encryption_method : -1,
+        get_param_value(args, 4).isNothing() ? -1 : (int)encryption_method,
         xsink);
 }
 

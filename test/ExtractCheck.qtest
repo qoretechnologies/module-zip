@@ -63,6 +63,7 @@ public class ExtractCheckTest inherits QUnit::Test {
         addTestCase("damaged content", \damagedTest());
         addTestCase("damaged encrypted content", \damagedEncryptedTest());
         addTestCase("encrypted content without a password", \noPasswordTest());
+        addTestCase("recompress() without compression or encryption", \recompressTest());
         addTestCase("an archive that cannot be written to its end", \limitedTest());
         addTestCase("the new file of a changed archive", \newFileTest());
         addTestCase("empty content in a new archive", \emptyContentTest());
@@ -1043,6 +1044,28 @@ public class ExtractCheckTest inherits QUnit::Test {
                 }
             }
         }
+    }
+
+    #! recompresses an archive with an encrypted or a plain entry; returns what the entry is then
+    private hash<ZipEntryInfo> recompressed(*string password, *int level, *int encryption_method) {
+        string path = scene() + "/a.zip";
+        {
+            ZipFile zip(path, "w");
+            zip.addText("a.txt", strmul("text", 100), NOTHING,
+                password ? <ZipAddOptions>{"password": password} : NOTHING);
+            zip.close();
+        }
+        ZipFile::recompress(path, ZIP_CM_DEFLATE, level, password, encryption_method);
+        return new ZipFile(path, "r").getEntry("a.txt");
+    }
+
+    recompressTest() {
+        assertFalse(recompressed("invented", NOTHING, ZIP_EM_NONE).is_encrypted, "no encryption");
+        assertTrue(recompressed("invented").is_encrypted, "the default encryption");
+        assertTrue(recompressed("invented", 6, ZIP_EM_AES_256).is_encrypted, "AES");
+        assertEq(ZIP_CM_STORE, recompressed(NOTHING, 0).compression_method, "level 0");
+        assertEq(ZIP_CM_DEFLATE, recompressed(NOTHING, 6).compression_method, "level 6");
+        assertEq(ZIP_CM_DEFLATE, recompressed().compression_method, "the default level");
     }
 
     #! runs code with an archive in a process that cannot write more than 8 KiB to a file; returns its error
