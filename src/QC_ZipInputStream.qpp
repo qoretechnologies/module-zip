@@ -51,7 +51,13 @@ zip.close();
     finished when the object is destroyed (for example, with the @ref delete "delete operator" or at the end of its
     scope); until then @ref ZipFile::close() raises an exception.
 
-    @note This class is not thread-safe. Concurrent access from multiple threads requires external synchronization.
+    An archive has one read position. When another method of the archive looks for or reads entries, or another stream is
+    opened, before this stream is finished, the stream loses its place: the next read() that needs the archive raises
+    \c ZIP-STREAM-ERROR, while the other call is not affected. To read several entries at the same time, use a
+    @ref ZipFile object for each of them.
+
+    @note A stream object can be used only in the thread that created it. Other threads can use the archive at the same
+    time, but the stream loses its place then, as described above.
 
     @see ZipFile::openRead()
 */
@@ -76,7 +82,8 @@ ZipInputStream::destructor() {
 
     @return the data read as binary, or @ref nothing if the end of the stream has been reached
 
-    @throw ZIP-STREAM-ERROR if an error occurs while reading, or the content is damaged
+    @throw ZIP-STREAM-ERROR if an error occurs while reading, the content is damaged, or another call has used the archive
+    since the stream was opened
     @throw ZIP-PASSWORD-ERROR the entry is encrypted, and the password is wrong or the data is damaged
 
     @see peek()
@@ -88,7 +95,8 @@ ZipInputStream::destructor() {
 //! Peeks the next byte from the stream without consuming it
 /** @return the next byte available to be read (0-255), or -1 if the end of the stream has been reached
 
-    @throw ZIP-STREAM-ERROR if an error occurs while peeking, or the content is damaged
+    @throw ZIP-STREAM-ERROR if an error occurs while peeking, the content is damaged, or another call has used the archive
+    since the stream was opened
     @throw ZIP-PASSWORD-ERROR the entry is encrypted, and the password is wrong or the data is damaged
 
     @see read()

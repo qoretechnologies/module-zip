@@ -38,13 +38,14 @@
 */
 class ZipInputStream : public InputStream {
 public:
-    //! Constructor - opens entry for reading
-    /** @param parent the parent ZipFile object
-        @param reader the minizip reader handle (must have entry located)
+    //! Constructor - opens the current entry of the archive's reader
+    /** Must be called with the write lock of the archive held
+
+        @param parent the archive
         @param entry_name the name of the entry being read
         @param xsink exception sink
     */
-    DLLLOCAL ZipInputStream(QoreZipFile* parent, void* reader, bool has_password, const std::string& entry_name, ExceptionSink* xsink);
+    DLLLOCAL ZipInputStream(QoreZipFile* parent, const std::string& entry_name, ExceptionSink* xsink);
 
     //! Destructor
     DLLLOCAL virtual ~ZipInputStream();
@@ -74,17 +75,25 @@ private:
     std::string entry_name; //!< name of the entry being read
     bool encrypted = false; //!< true if the entry is encrypted
     bool entry_open;        //!< true if the entry can be read
+    bool lost = false;      //!< true if the stream ended because another call used the archive's reader
     bool counted = false;   //!< true if the stream is counted as active in the archive
     bool eof;               //!< true if the end of the entry was reached; the last byte can still be in peek_byte
     int peek_byte;          //!< buffered peek byte, -2 if none
 
-    //! Reads from the entry; checks it with its last bytes, so that these are given out only if it is right
+    //! Reads from the entry with the lock of the archive
+    /** The content is checked with its last bytes, so that these are given out only if it is right
+    */
     DLLLOCAL int32_t readEntry(void* ptr, int64 limit, ExceptionSink* xsink);
 
-    //! Raises an exception and finishes the stream
+    //! Raises an exception and finishes the stream; must be called with the lock of the archive held
     DLLLOCAL int32_t raiseError(int32_t err, const char* what, ExceptionSink* xsink);
 
+    //! Raises the exception for a stream that ended with an error before
+    DLLLOCAL void raiseNotOpen(ExceptionSink* xsink) const;
+
     //! Closes the entry and ends the stream's use of the archive; has no effect if this was already done
+    /** Must be called with the lock of the archive held
+    */
     DLLLOCAL void finish();
 };
 

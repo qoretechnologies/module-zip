@@ -282,7 +282,8 @@ hashdecl Qore::Zip::ZipExtractOptions {
 
     //! Optional callback called for each entry being extracted
     /** The callback receives the entry name as a string argument. It is called when all entries have been checked,
-        and before the entry is written; an exception in it ends the extraction.
+        and before the entry is written; an exception in it ends the extraction. It can use the archive, but not close
+        it: @ref ZipFile::close() raises \c ZIP-ERROR in it.
 
         @par Example:
         @code{.py}
@@ -348,6 +349,12 @@ zip.close();
     ZIP64 extensions are handled automatically. Archives with more than 65,535 entries, files
     larger than 4 GB, or total archive sizes exceeding 4 GB are supported transparently without
     any special configuration.
+
+    @par Threads
+    A ZipFile object can be used in several threads. Its methods run one after the other: a long extraction makes calls
+    in other threads wait. While an \c entry_callback runs, other calls are possible, also in the callback itself, but
+    the archive cannot be closed. For reading in parallel, use a ZipFile object for each thread. An archive has one read
+    position, which limits the use of streams: see @ref ZipInputStream.
 */
 qclass ZipFile [arg=QoreZipFile* zf; ns=Qore::Zip];
 
@@ -416,14 +423,17 @@ ZipFile::destructor() {
 
 //! Closes the archive
 /** The end of a new archive is written here. The archive is closed also if this fails, but not if one of its streams is
-    not finished.
+    not finished or an extraction is running.
 
     @throw ZIP-ERROR error closing the archive, for example if its end cannot be written; the archive is not complete
         then
-    @throw ZIP-ERROR a stream of the archive is not finished: a @ref ZipOutputStream that was not closed, or a
-        @ref ZipInputStream that was not read to its end; the archive stays open in this case
+    @throw ZIP-ERROR a stream of the archive is not finished: a @ref ZipOutputStream that was not closed, a
+        @ref ZipInputStream that was not read to its end, or a callback of an extraction that runs; the archive stays
+        open in this case
 
-    @note Stream objects that are finished do not have to be destroyed before the archive is closed.
+    @note Stream objects that are finished do not have to be destroyed before the archive is closed. A
+    @ref ZipInputStream that lost its place, because another call used the archive, is not finished until a read() or
+    peek() has raised the exception for it, or the object is destroyed.
 */
 nothing ZipFile::close() {
     zf->close(xsink);
@@ -434,8 +444,9 @@ nothing ZipFile::close() {
 
     @return the archive as binary data
 
-    @throw ZIP-ERROR error getting archive data, archive not in memory mode, or a @ref ZipOutputStream of the archive
-    was not closed
+    @throw ZIP-ERROR error getting archive data, or archive not in memory mode
+    @throw ZIP-ERROR a stream of the archive is not finished, or a callback of an extraction runs; the archive stays open
+        in this case
 */
 binary ZipFile::toData() {
     return zf->toData(xsink);
@@ -842,6 +853,11 @@ while (*binary data = is.read(65536)) {
     # process chunk
 }
     @endcode
+
+    @note Two input streams of one archive cannot be read at the same time. This method can be called while another
+    stream is not finished, but that stream loses its place then: its next read() that needs the archive raises
+    \c ZIP-STREAM-ERROR. The new stream is not affected. To read several entries at the same time, use a ZipFile object
+    for each of them.
 
     @see ZipInputStream
 */

@@ -1,0 +1,211 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# test-platform: macos - native zip stream lifetimes, threads
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%requires QUnit
+%requires FsUtil
+%requires zip
+%exec-class SharedReaderThreadsTest
+
+class SharedReaderThreadsTest inherits QUnit::Test {
+    private {
+        const Size = 50000;
+        const LostRegex = "another call has used the archive";
+        const Rounds = 40;
+    }
+
+    constructor() : Test("SharedReaderThreads", "1.0") {
+        addTestCase("two threads read one archive", \reading());
+        addTestCase("streams in two threads", \streams());
+        addTestCase("a stream and calls in another thread", \streamAndCalls());
+        addTestCase("a callback waits for another thread", \callbackThread());
+        addTestCase("a callback cannot close the archive", \callbackClose());
+        addTestCase("a callback destroys the ZipFile object", \callbackDelete());
+        addTestCase("a callback that fails", \callbackError());
+        set_return_value(main());
+    }
+
+    private string content(string name) {
+        return strmul(name + "0123456789", Size / 11);
+    }
+
+    private binary makeArchive() {
+        ZipFile zip();
+        map zip.addText($1, content($1)), ("a", "b", "c");
+        return zip.toData();
+    }
+
+    # runs the code in two threads, and reports the errors of both
+    private runTwo(code one, code two) {
+        Queue errors();
+        Counter done(2);
+        foreach code c in (one, two) {
+            # an argument: a closure would share the variable of the loop
+            background sub (code run) {
+                on_exit done.dec();
+                try {
+                    run();
+                } catch (hash<ExceptionInfo> ex) {
+                    errors.push(sprintf("%s: %s", ex.err, ex.desc));
+                }
+            }(c);
+        }
+        done.waitForZero();
+        list<string> l();
+        while (!errors.empty()) {
+            push l, errors.get();
+        }
+        assertEq((), l);
+    }
+
+    private check(string name, auto expected, auto value) {
+        if (expected != value) {
+            throw "WRONG-CONTENT", name;
+        }
+    }
+
+    reading() {
+        TmpDir tmp();
+        ZipFile zip(makeArchive());
+        runTwo(sub () {
+            for (int i = 0; i < Rounds; ++i) {
+                check("a", content("a"), zip.readText("a"));
+                check("count", 3, zip.count());
+                check("entries", ("a", "b", "c"), (map $1.name, zip.entries()));
+            }
+        }, sub () {
+            for (int i = 0; i < Rounds; ++i) {
+                check("b", content("b"), zip.readText("b"));
+                check("info", "c", zip.getEntry("c").name);
+                check("verify", (True, True, True), (map $1.valid, zip.verify()));
+                zip.setPassword("password " + i);
+                zip.extractEntry("c", tmp.path + "/c");
+                check("c", content("c"), File::readTextFile(tmp.path + "/c"));
+            }
+        });
+        zip.close();
+        assertThrows("ZIP-ERROR", "closed", \zip.count());
+    }
+
+    # reads an entry with a stream: the content is right, or the stream reports that it lost its place
+    private bool readStream(ZipFile zip, string name, int size) {
+        string expected = content(name);
+        ZipInputStream is = zip.openRead(name);
+        binary data = binary();
+        try {
+            is.peek();
+            while (*binary chunk = is.read(size)) {
+                data += chunk;
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err != "ZIP-STREAM-ERROR" || ex.desc !~ /another call has used the archive/) {
+                rethrow;
+            }
+            check(name, expected.substr(0, data.size()), data.toString("UTF-8"));
+            return False;
+        }
+        check(name, expected, data.toString("UTF-8"));
+        return True;
+    }
+
+    streams() {
+        ZipFile zip(makeArchive());
+        runTwo(sub () {
+            map readStream(zip, "a", 1000), xrange(Rounds);
+        }, sub () {
+            map readStream(zip, "b", 3000), xrange(Rounds);
+        });
+        # all streams are finished
+        assertTrue(readStream(zip, "c", 1000));
+        zip.close();
+        assertThrows("ZIP-ERROR", "closed", \zip.count());
+    }
+
+    streamAndCalls() {
+        ZipFile zip(makeArchive());
+        # the order is fixed here: the call of the other thread comes between two reads
+        ZipInputStream is = zip.openRead("a");
+        assertEq(content("a").substr(0, 100), is.read(100).toString("UTF-8"));
+        runTwo(sub () { check("b", content("b"), zip.readText("b")); }, sub () { check("count", 3, zip.count()); });
+        assertThrows("ZIP-STREAM-ERROR", LostRegex, \is.read(), 100);
+
+        runTwo(sub () {
+            map readStream(zip, "a", 1000), xrange(Rounds);
+        }, sub () {
+            for (int i = 0; i < Rounds; ++i) {
+                check("b", content("b"), zip.readText("b"));
+                check("count", 3, zip.count());
+            }
+        });
+        zip.close();
+        assertThrows("ZIP-ERROR", "closed", \zip.count());
+    }
+
+    callbackThread() {
+        TmpDir tmp();
+        ZipFile zip(makeArchive());
+        int calls = 0;
+        zip.extractAll(tmp.path + "/x", <ZipExtractOptions>{
+            "entry_callback": sub (string name) {
+                Queue result();
+                background sub () {
+                    try {
+                        result.push(zip.readText("c"));
+                    } catch (hash<ExceptionInfo> ex) {
+                        result.push(ex.err);
+                    }
+                }();
+                # the time limit only ends the test if the thread can never read
+                assertEq(content("c"), result.get(60s));
+                ++calls;
+            },
+        });
+        assertEq(3, calls);
+        map assertEq(content($1), File::readTextFile(tmp.path + "/x/" + $1)), ("a", "b", "c");
+        zip.close();
+    }
+
+    callbackClose() {
+        TmpDir tmp();
+        ZipFile zip(makeArchive());
+        zip.extractAll(tmp.path + "/x", <ZipExtractOptions>{
+            "entry_callback": sub (string name) {
+                assertThrows("ZIP-ERROR", "while its entries are extracted", \zip.close());
+                assertThrows("ZIP-ERROR", "while its entries are extracted", \zip.toData());
+            },
+        });
+        map assertEq(content($1), File::readTextFile(tmp.path + "/x/" + $1)), ("a", "b", "c");
+        zip.close();
+        assertThrows("ZIP-ERROR", "closed", \zip.count());
+    }
+
+    callbackDelete() {
+        TmpDir tmp();
+        ZipFile zip(makeArchive());
+        int calls = 0;
+        zip.extractAll(tmp.path + "/x", <ZipExtractOptions>{
+            "entry_callback": sub (string name) {
+                if (!calls++) {
+                    assertThrows("ZIP-ERROR", "while its entries are extracted", sub () { delete zip; });
+                }
+            },
+        });
+        assertEq(3, calls);
+        map assertEq(content($1), File::readTextFile(tmp.path + "/x/" + $1)), ("a", "b", "c");
+    }
+
+    callbackError() {
+        TmpDir tmp();
+        ZipFile zip(makeArchive());
+        assertThrows("STOP", \zip.extractAll(), (tmp.path + "/x", <ZipExtractOptions>{
+            "entry_callback": sub (string name) {
+                throw "STOP", name;
+            },
+        }));
+        # neither the lock nor the state of the extraction is kept
+        assertEq(content("a"), zip.readText("a"));
+        zip.close();
+        assertThrows("ZIP-ERROR", "closed", \zip.count());
+    }
+}

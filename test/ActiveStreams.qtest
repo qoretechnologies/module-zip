@@ -197,6 +197,8 @@ class ActiveStreamsTest inherits QUnit::Test {
             ZipFile zip(archive);
             zip.setPassword("right");
             ZipInputStream is = zip.openRead(name);
+            # a stream that was not read is not finished, also if its entry is empty
+            assertThrows("ZIP-ERROR", ActiveRegex, \zip.close(), NOTHING, name);
             assertEq(name == "empty" ? "" : Content, readAll(is), name);
             # the end of the data is reported again and does not release the stream again
             assertEq(NOTHING, is.read(1), name);

@@ -259,9 +259,7 @@ void QoreZipFile::close(ExceptionSink* xsink) {
         return;
     }
 
-    // Check for active streams
-    if (active_streams > 0) {
-        xsink->raiseException("ZIP-ERROR", "cannot close archive with %d active stream(s)", (int)active_streams);
+    if (checkUnused("close", xsink)) {
         return;
     }
 
@@ -303,9 +301,7 @@ BinaryNode* QoreZipFile::toData(ExceptionSink* xsink) {
         return nullptr;
     }
 
-    // Check for active streams
-    if (active_streams > 0) {
-        xsink->raiseException("ZIP-ERROR", "cannot finalize archive with %d active stream(s)", (int)active_streams);
+    if (checkUnused("finalize", xsink)) {
         return nullptr;
     }
 
@@ -360,6 +356,30 @@ BinaryNode* QoreZipFile::toData(ExceptionSink* xsink) {
     closed = true;
 
     return new BinaryNode(copy, buf_size);
+}
+
+int QoreZipFile::checkUnused(const char* what, ExceptionSink* xsink) {
+    if (callbacks) {
+        xsink->raiseException("ZIP-ERROR", "cannot %s archive while its entries are extracted", what);
+        return -1;
+    }
+    if (active_streams > 0) {
+        xsink->raiseException("ZIP-ERROR", "cannot %s archive with %d active stream(s)", what, (int)active_streams);
+        return -1;
+    }
+    return 0;
+}
+
+void QoreZipFile::takeReader() {
+    if (reader_user) {
+        reader_user = nullptr;
+        mz_zip_reader_entry_close(reader);
+    }
+}
+
+void QoreZipFile::setReaderPassword(const std::string& pwd) {
+    const std::string& p = pwd.empty() ? password : pwd;
+    mz_zip_reader_set_password(reader, p.empty() ? nullptr : p.c_str());
 }
 
 bool QoreZipFile::checkOpenUnlocked(ExceptionSink* xsink, bool forWrite) {
@@ -456,7 +476,7 @@ std::string QoreZipFile::getSymlinkTarget(bool has_password, ExceptionSink* xsin
         return std::string();
     }
 
-    SimpleRefHolder<BinaryNode> data(readContent(reader, has_password, "read target of symlink", xsink));
+    SimpleRefHolder<BinaryNode> data(readContent(reader, has_password, &reader_user, "read target of symlink", xsink));
     return data ? std::string(static_cast<const char*>(data->getPtr()), data->size()) : std::string();
 }
 
@@ -518,7 +538,7 @@ QoreHashNode* QoreZipFile::createEntryInfo(mz_zip_file* file_info, ExceptionSink
 }
 
 QoreListNode* QoreZipFile::entries(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker lock(rwlock);
+    QoreAutoRWWriteLocker lock(rwlock);
 
     if (!checkOpenUnlocked(xsink, false)) {
         return nullptr;
@@ -531,6 +551,7 @@ QoreListNode* QoreZipFile::entries(ExceptionSink* xsink) {
 
     ReferenceHolder<QoreListNode> list(new QoreListNode(hashdeclZipEntryInfo->getTypeInfo(true)), xsink);
 
+    takeReader();
     int32_t err = mz_zip_reader_goto_first_entry(reader);
     while (err == MZ_OK) {
         mz_zip_file* file_info = nullptr;
@@ -552,7 +573,7 @@ QoreListNode* QoreZipFile::entries(ExceptionSink* xsink) {
 }
 
 int64 QoreZipFile::count(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker lock(rwlock);
+    QoreAutoRWWriteLocker lock(rwlock);
 
     if (!checkOpenUnlocked(xsink, false)) {
         return -1;
@@ -564,6 +585,7 @@ int64 QoreZipFile::count(ExceptionSink* xsink) {
     }
 
     int64 count = 0;
+    takeReader();
     int32_t err = mz_zip_reader_goto_first_entry(reader);
     while (err == MZ_OK) {
         count++;
@@ -574,12 +596,13 @@ int64 QoreZipFile::count(ExceptionSink* xsink) {
 }
 
 bool QoreZipFile::hasEntry(const char* name, ExceptionSink* xsink) {
-    QoreAutoRWReadLocker lock(rwlock);
+    QoreAutoRWWriteLocker lock(rwlock);
 
     if (!checkOpenUnlocked(xsink, false)) {
         return false;
     }
 
+    takeReader();
     int32_t err = mz_zip_reader_locate_entry(reader, name, 0);
     return err == MZ_OK;
 }
@@ -598,10 +621,14 @@ int32_t ZipEntryReader::open() {
     has_crc = zip_has_checksum(info);
     err = mz_zip_reader_entry_open(reader);
     is_open = err == MZ_OK;
+    if (is_open && user) {
+        *user = this;
+    }
     return err;
 }
 
 int32_t ZipEntryReader::read(void* buf, int32_t len) {
+    assert(!lost());
     if (!is_open) {
         return ended ? 0 : MZ_PARAM_ERROR;
     }
@@ -642,11 +669,20 @@ int32_t ZipEntryReader::close() {
     if (!is_open) {
         return MZ_OK;
     }
+    bool is_lost = lost();
     is_open = false;
+    if (is_lost) {
+        // the reader is at the entry of somebody else
+        return MZ_OK;
+    }
+    if (user) {
+        *user = nullptr;
+    }
     return mz_zip_reader_entry_close(reader);
 }
 
-BinaryNode* QoreZipFile::readContent(void* reader, bool has_password, const char* what, ExceptionSink* xsink) {
+BinaryNode* QoreZipFile::readContent(void* reader, bool has_password, ZipEntryReader** user, const char* what,
+        ExceptionSink* xsink) {
     mz_zip_file* file_info = nullptr;
     int32_t err = mz_zip_reader_entry_get_info(reader, &file_info);
     if (err != MZ_OK) {
@@ -657,7 +693,7 @@ BinaryNode* QoreZipFile::readContent(void* reader, bool has_password, const char
     bool encrypted = file_info->flag & MZ_ZIP_FLAG_ENCRYPTED;
     int64 size = file_info->uncompressed_size;
 
-    ZipEntryReader entry(reader, has_password);
+    ZipEntryReader entry(reader, has_password, user);
     err = entry.open();
     if (err != MZ_OK) {
         raiseMzError(xsink, err, what, name.c_str(), nullptr, encrypted);
@@ -681,12 +717,13 @@ BinaryNode* QoreZipFile::readContent(void* reader, bool has_password, const char
 }
 
 BinaryNode* QoreZipFile::read(const char* name, ExceptionSink* xsink) {
-    QoreAutoRWReadLocker lock(rwlock);
+    QoreAutoRWWriteLocker lock(rwlock);
 
     if (!checkOpenUnlocked(xsink, false)) {
         return nullptr;
     }
 
+    takeReader();
     int32_t err = mz_zip_reader_locate_entry(reader, name, 0);
     if (err != MZ_OK) {
         xsink->raiseException("ZIP-ERROR", "entry '%s' not found", name);
@@ -725,7 +762,7 @@ BinaryNode* QoreZipFile::read(const char* name, ExceptionSink* xsink) {
         mz_zip_reader_set_password(reader, password.c_str());
     }
 
-    return readContent(reader, !password.empty(), "read", xsink);
+    return readContent(reader, !password.empty(), &reader_user, "read", xsink);
 }
 
 QoreStringNode* QoreZipFile::readText(const char* name, const char* encoding, ExceptionSink* xsink) {
@@ -739,12 +776,13 @@ QoreStringNode* QoreZipFile::readText(const char* name, const char* encoding, Ex
 }
 
 QoreHashNode* QoreZipFile::getEntry(const char* name, ExceptionSink* xsink) {
-    QoreAutoRWReadLocker lock(rwlock);
+    QoreAutoRWWriteLocker lock(rwlock);
 
     if (!checkOpenUnlocked(xsink, false)) {
         return nullptr;
     }
 
+    takeReader();
     int32_t err = mz_zip_reader_locate_entry(reader, name, 0);
     if (err != MZ_OK) {
         xsink->raiseException("ZIP-ERROR", "entry '%s' not found", name);
@@ -1745,6 +1783,8 @@ int32_t QoreZipFile::gotoItem(const ZipExtractItem& item) {
     if (err != MZ_OK) {
         return err;
     }
+    // a callback can have left a stream open, also at this entry
+    takeReader();
     // the items are in the order of the archive, so the entry comes after the current one, if the callback did not use
     // the archive, too; otherwise it is searched from the start
     for (bool from_start : {false, true}) {
@@ -1827,9 +1867,7 @@ int QoreZipFile::writeItem(const ZipExtractPlan& plan, const ZipExtractItem& ite
         raiseMzError(xsink, err, "extract", item.name.c_str(), item.out_path.c_str(), item.encrypted);
         return -1;
     }
-    if (!plan.password.empty()) {
-        mz_zip_reader_set_password(reader, plan.password.c_str());
-    }
+    setReaderPassword(plan.password);
 
     // a new file: a link that was made meanwhile is not followed
     ZipFdHolder fd(openat(dirfd, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666));
@@ -1844,7 +1882,7 @@ int QoreZipFile::writeItem(const ZipExtractPlan& plan, const ZipExtractItem& ite
         }
     });
 
-    ZipEntryReader entry(reader, !plan.password.empty());
+    ZipEntryReader entry(reader, !plan.password.empty(), &reader_user);
     err = entry.open();
     if (err == MZ_OK) {
         std::vector<char> buf(65536);
@@ -1891,17 +1929,17 @@ int QoreZipFile::writeItem(const ZipExtractPlan& plan, const ZipExtractItem& ite
 int QoreZipFile::extractIntern(ZipExtractPlan& plan, const QoreListNode* names,
                                const std::unordered_set<std::string>* name_set, QoreSandboxManagerHelper& smh,
                                QoreListNode* extracted, QoreListNode* skipped, ExceptionSink* xsink) {
+    takeReader();
+
     // Pre-check: any encrypted entry without a password → clear error, no I/O.
     if (!checkPasswordAvailableUnlocked(plan.password, names, xsink)) {
         return -1;
     }
     // the reader keeps the pointer only
     ON_BLOCK_EXIT([this]() {
-        mz_zip_reader_set_password(reader, password.empty() ? nullptr : password.c_str());
+        setReaderPassword(std::string());
     });
-    if (!plan.password.empty()) {
-        mz_zip_reader_set_password(reader, plan.password.c_str());
-    }
+    setReaderPassword(plan.password);
 
     // everything is checked before anything is written
     if (planEntries(plan, name_set, xsink) || planPlaces(plan, smh, xsink)) {
@@ -1931,6 +1969,14 @@ int QoreZipFile::extractIntern(ZipExtractPlan& plan, const QoreListNode* names,
         if (plan.entry_callback) {
             ReferenceHolder<QoreListNode> args(new QoreListNode(stringTypeInfo), xsink);
             args->push(new QoreStringNode(item.name), xsink);
+            // the callback can use the archive, also with other threads, or wait for them
+            setReaderPassword(std::string());
+            ++callbacks;
+            rwlock.unlock();
+            ON_BLOCK_EXIT([this]() {
+                rwlock.wrlock();
+                --callbacks;
+            });
             plan.entry_callback->execValue(*args, xsink).discard(xsink);
             if (*xsink) {
                 return -1;
@@ -1998,7 +2044,7 @@ void QoreZipFile::addSymlink(const char* name, const char* target, ExceptionSink
 }
 
 QoreListNode* QoreZipFile::verify(const QoreHashNode* opts, ExceptionSink* xsink) {
-    QoreAutoRWReadLocker lock(rwlock);
+    QoreAutoRWWriteLocker lock(rwlock);
 
     if (!checkOpenUnlocked(xsink, false)) {
         return nullptr;
@@ -2012,16 +2058,18 @@ QoreListNode* QoreZipFile::verify(const QoreHashNode* opts, ExceptionSink* xsink
     std::string verify_pwd;
     // the reader keeps the pointer only
     ON_BLOCK_EXIT([this]() {
-        mz_zip_reader_set_password(reader, password.empty() ? nullptr : password.c_str());
+        setReaderPassword(std::string());
     });
     if (opts) {
         QoreValue v = opts->getKeyValue("password");
         if (!v.isNothing() && v.getType() == NT_STRING) {
             QoreStringValueHelper str(v);
             verify_pwd.assign(str->c_str(), str->size());
-            mz_zip_reader_set_password(reader, verify_pwd.c_str());
+            setReaderPassword(verify_pwd);
         }
     }
+
+    takeReader();
 
     // Pre-check: encrypted entries without a password can't be verified — raise before reading.
     if (!checkPasswordAvailableUnlocked(verify_pwd, nullptr, xsink)) {
@@ -2053,7 +2101,7 @@ QoreListNode* QoreZipFile::verify(const QoreHashNode* opts, ExceptionSink* xsink
         ReferenceHolder<QoreHashNode> result(new QoreHashNode(hashdeclZipVerifyResult, xsink), xsink);
         result->setKeyValue("name", new QoreStringNode(file_info->filename), xsink);
 
-        ZipEntryReader entry(reader, !verify_pwd.empty());
+        ZipEntryReader entry(reader, !verify_pwd.empty(), &reader_user);
         int32_t entry_err = entry.open();
         const char* action = "open";
         if (entry_err == MZ_OK) {
@@ -2083,7 +2131,7 @@ QoreListNode* QoreZipFile::verify(const QoreHashNode* opts, ExceptionSink* xsink
 }
 
 QoreHashNode* QoreZipFile::extractAll(const char* destPath, const QoreHashNode* opts, ExceptionSink* xsink) {
-    QoreAutoRWReadLocker lock(rwlock);
+    QoreAutoRWWriteLocker lock(rwlock);
 
     if (!checkOpenUnlocked(xsink, false)) {
         return nullptr;
@@ -2122,7 +2170,7 @@ QoreHashNode* QoreZipFile::extractAll(const char* destPath, const QoreHashNode* 
 
 QoreListNode* QoreZipFile::extractEntries(const char* destPath, const QoreListNode* entryNames,
                                            const QoreHashNode* opts, ExceptionSink* xsink) {
-    QoreAutoRWReadLocker lock(rwlock);
+    QoreAutoRWWriteLocker lock(rwlock);
 
     if (!checkOpenUnlocked(xsink, false)) {
         return nullptr;
@@ -2205,7 +2253,7 @@ void QoreZipFile::addPath(const char* path, const char* root_path, const QoreHas
 }
 
 void QoreZipFile::extractEntry(const char* name, const char* destPath, ExceptionSink* xsink) {
-    QoreAutoRWReadLocker lock(rwlock);
+    QoreAutoRWWriteLocker lock(rwlock);
 
     if (!checkOpenUnlocked(xsink, false)) {
         return;
@@ -2227,6 +2275,7 @@ void QoreZipFile::extractEntry(const char* name, const char* destPath, Exception
         return;
     }
 
+    takeReader();
     int32_t err = mz_zip_reader_locate_entry(reader, name, 0);
     if (err != MZ_OK) {
         xsink->raiseException("ZIP-ERROR", "entry '%s' not found", name);
@@ -2421,7 +2470,7 @@ QoreHashNode* QoreZipFile::replaceEntries(const char* archive_path, const QoreHa
                 // encryption compares one byte only when an entry is opened, so its content must be right, too
                 int encryption_method = zip_encryption_method(file_info);
                 if (encryption_method != ZIP_EM_NONE) {
-                    ZipEntryReader entry(src_reader, !password.empty());
+                    ZipEntryReader entry(src_reader, !password.empty(), nullptr);
                     int32_t entry_err = entry.open();
                     if (entry_err == MZ_OK) {
                         std::vector<char> old_data(64 * 1024);
@@ -2833,7 +2882,7 @@ QoreHashNode* QoreZipFile::recompress(const char* archive_path, int16_t compress
                 break;
             }
         } else {
-            SimpleRefHolder<BinaryNode> data(readContent(src_reader, !pwd_str.empty(), "read", xsink));
+            SimpleRefHolder<BinaryNode> data(readContent(src_reader, !pwd_str.empty(), nullptr, "read", xsink));
             if (*xsink) {
                 break;
             }
@@ -2915,6 +2964,10 @@ void QoreZipFile::setPassword(const char* pwd) {
     } else {
         password.clear();
     }
+    if (reader) {
+        // the reader must not keep a pointer to the old value
+        setReaderPassword(password);
+    }
 }
 
 QoreStringNode* QoreZipFile::getPath() const {
@@ -2983,13 +3036,14 @@ QoreStringNode* QoreZipEntry::getComment() const {
 }
 
 QoreObject* QoreZipFile::openInputStream(const char* name, ExceptionSink* xsink) {
-    QoreAutoRWReadLocker lock(rwlock);
+    QoreAutoRWWriteLocker lock(rwlock);
 
     if (!checkOpenUnlocked(xsink, false)) {
         return nullptr;
     }
 
     // Locate the entry
+    takeReader();
     int32_t err = mz_zip_reader_locate_entry(reader, name, 0);
     if (err != MZ_OK) {
         xsink->raiseException("ZIP-ERROR", "entry '%s' not found", name);
@@ -3000,8 +3054,9 @@ QoreObject* QoreZipFile::openInputStream(const char* name, ExceptionSink* xsink)
         mz_zip_reader_set_password(reader, password.c_str());
     }
 
-    // Create the stream - it opens the entry and counts itself as active if that succeeds
-    ReferenceHolder<ZipInputStream> stream(new ZipInputStream(this, reader, !password.empty(), name, xsink), xsink);
+    // Create the stream - it opens the entry and counts itself as active if that succeeds; if it does not, its destructor
+    // does not take the lock
+    ReferenceHolder<ZipInputStream> stream(new ZipInputStream(this, name, xsink), xsink);
     if (*xsink) {
         return nullptr;
     }
