@@ -23,6 +23,10 @@
       the stream object still exists; before, @ref Qore::Zip::ZipFile::close() raised \c ZIP-ERROR until the object was
       destroyed
     - @ref Qore::Zip::ZipFile::close() counts the open streams correctly after @ref Qore::Zip::ZipFile::openRead() failed
+    - a @ref Qore::Zip::ZipInputStream raises \c ZIP-STREAM-ERROR with the cause when another call used the archive
+      before the stream was finished, and does not affect that call
+    - calls of @ref Qore::Zip::ZipFile in several threads that read from the archive run one after the other, and
+      \c entry_callback in @ref Qore::Zip::ZipExtractOptions can use the archive, but not close it
     - a @ref Qore::Zip::ZipInputStream keeps its archive open if the @ref Qore::Zip::ZipFile object is destroyed first
     - @ref Qore::Zip::ZipFile::recompress() uses a compression level of 0 and
       @ref Qore::Zip::ZIP_EM_NONE as given; before, they were taken as the default

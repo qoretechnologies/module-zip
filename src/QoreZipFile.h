@@ -67,14 +67,20 @@ struct ZipStoredEntry {
 
 //! Reads the content of the current entry of a reader and checks it at its end
 /** Every method that gives out or copies content uses this class. An entry whose end was not reached is not checked.
+
+    A minizip reader has one position and one open entry. With an archive, the object that has the entry open is entered
+    in "user"; when another call takes the reader (see QoreZipFile::takeReader()), the object has lost its place, and
+    does not touch the reader any more. All calls must be made with the lock of the archive held.
 */
 class ZipEntryReader {
 public:
     /** @param reader the minizip reader
         @param has_password if the reader has a password: without one an encrypted entry is not opened, as minizip gives
         out its encrypted data as the content then
+        @param user where the archive has the object that has the entry open; nullptr for a reader that nobody else uses
     */
-    DLLLOCAL ZipEntryReader(void* reader, bool has_password) : reader(reader), has_password(has_password) {
+    DLLLOCAL ZipEntryReader(void* reader, bool has_password, ZipEntryReader** user)
+        : reader(reader), user(user), has_password(has_password) {
     }
 
     ZipEntryReader(const ZipEntryReader&) = delete;
@@ -90,10 +96,17 @@ public:
     //! Reads the next bytes
     /** @return the number of bytes, 0 at the end if the size and the checksum are right, or a minizip error code: @c
         MZ_CRC_ERROR if they are not
+
+        Must not be called when lost() returns true
     */
     DLLLOCAL int32_t read(void* buf, int32_t len);
 
-    //! Closes the entry; nothing is checked
+    //! Returns true if the entry was open, and another call has taken the reader since then
+    DLLLOCAL bool lost() const {
+        return is_open && user && *user != this;
+    }
+
+    //! Closes the entry if it is still open; nothing is checked
     DLLLOCAL int32_t close();
 
     //! Returns true if all bytes that the entry should have were read; the content is not checked yet
@@ -103,6 +116,7 @@ public:
 
 private:
     void* reader;
+    ZipEntryReader** user;
     int64_t size = 0;
     int64_t count = 0;
     uint32_t crc = 0;
@@ -111,16 +125,20 @@ private:
     bool has_crc = false;
     bool is_open = false;
     bool ended = false;
-
 };
 
 //! QoreZipFile - private data class for ZipFile Qore class
-/** This class is thread-safe. All public methods acquire appropriate locks.
-    However, stream objects (ZipInputStream, ZipOutputStream) are not thread-safe
-    and should only be used from a single thread.
+/** This class is thread-safe: all public methods acquire the lock. Every method that moves the reader or reads from it
+    takes the write lock, as there is one reader with one position, and calls takeReader() before; so do the streams for
+    each read(). No code of the user runs with the lock held: it is released during the callback of an extraction.
+
+    A stream object (ZipInputStream, ZipOutputStream) is not thread-safe and can be used only from a single thread, but
+    streams of one archive can be used in different threads. Only one ZipInputStream can be read at a time: it loses its
+    place when another method moves the reader.
 */
 class QoreZipFile : public AbstractPrivateData {
     friend struct ZipLinkWay;
+    friend class ZipInputStream;
 public:
     //! Returns true if an error of an entry can come from a wrong password
     DLLLOCAL static bool isPasswordError(int32_t err, bool encrypted) {
@@ -274,12 +292,6 @@ public:
     //! Open an output stream for writing an entry
     DLLLOCAL QoreObject* openOutputStream(const char* name, const QoreHashNode* opts, ExceptionSink* xsink);
 
-    //! Get reader handle (for stream classes)
-    DLLLOCAL void* getReader() const { return reader; }
-
-    //! Get writer handle (for stream classes)
-    DLLLOCAL void* getWriter() const { return writer; }
-
 private:
     mutable QoreRWLock rwlock;          //!< Read-write lock for thread safety
     std::string filepath;
@@ -292,6 +304,8 @@ private:
     bool in_memory;
     bool closed;
     bool recover;                    //!< Recovery mode for corrupted archives
+    ZipEntryReader* reader_user = nullptr;  //!< Who has the entry of the reader open, if it is open
+    int callbacks = 0;                   //!< Count of extractions that run a callback, with the lock released
     std::atomic<int> active_streams;     //!< Count of streams that are not finished
     int64 max_alloc_size;                //!< Maximum size for memory allocations
     // minizip's zero-copy reader borrows the buffer until it is closed. Holding a
@@ -335,6 +349,19 @@ private:
                                        const char* entry_name, const char* destPath,
                                        bool entry_encrypted);
 
+    //! Must be called with the write lock held before the reader is moved: a stream that is reading loses its place
+    DLLLOCAL void takeReader();
+
+    //! Sets the password of the reader: the given one, or that of the archive if it is empty
+    /** The reader keeps the pointer only
+    */
+    DLLLOCAL void setReaderPassword(const std::string& pwd);
+
+    //! Checks that no stream and no extraction needs the archive (must be called with the write lock held)
+    /** @return 0 for OK, -1 for an exception
+    */
+    DLLLOCAL int checkUnused(const char* what, ExceptionSink* xsink);
+
     //! Check archive is open and in correct mode (must be called with lock held)
     DLLLOCAL bool checkOpenUnlocked(ExceptionSink* xsink, bool forWrite = false);
 
@@ -365,7 +392,7 @@ private:
     DLLLOCAL void parseExtractOptions(const QoreHashNode* opts, ZipExtractPlan& plan);
 
     //! Extracts entries: all are checked before the first one is written
-    /** Must be called with the lock held
+    /** Must be called with the write lock held; it is released while the callback runs
 
         @param plan the destination and the options
         @param names the names for the check of passwords
@@ -393,9 +420,12 @@ private:
                                size_t count, std::string& real, ExceptionSink* xsink);
 
     //! Returns the checked content of the current entry of a reader
-    /** @param what what is done, for messages
+    /** @param reader the minizip reader
+        @param user see ZipEntryReader
+        @param what what is done, for messages
     */
-    DLLLOCAL static BinaryNode* readContent(void* reader, bool has_password, const char* what, ExceptionSink* xsink);
+    DLLLOCAL static BinaryNode* readContent(void* reader, bool has_password, ZipEntryReader** user, const char* what,
+                                            ExceptionSink* xsink);
 
     //! Checks that the target of a link is below the destination
     DLLLOCAL int checkLinkTarget(const ZipExtractPlan& plan, const ZipExtractItem& item, ExceptionSink* xsink);

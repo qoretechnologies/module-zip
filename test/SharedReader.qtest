@@ -1,0 +1,310 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# test-platform: macos - native zip stream lifetimes
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%requires QUnit
+%requires FsUtil
+%requires zip
+%exec-class SharedReaderTest
+
+class SharedReaderTest inherits QUnit::Test {
+    private {
+        const Size = 200000;
+        const LostRegex = "another call has used the archive";
+        const ActiveRegex = "1 active stream";
+    }
+
+    constructor() : Test("SharedReader", "1.0") {
+        addTestCase("a call that moves the reader ends a stream", \movingCalls());
+        addTestCase("a call that is refused for a missing password", \missingPassword());
+        addTestCase("a call that does not move the reader", \otherCalls());
+        addTestCase("a second stream", \secondStream());
+        addTestCase("destruction of a stream that lost its place", \destruction());
+        addTestCase("a peeked byte", \peekedByte());
+        addTestCase("two streams of one entry", \sameEntry());
+        addTestCase("a finished stream", \finishedStream());
+        addTestCase("a damaged entry beside a stream", \damagedEntry());
+        addTestCase("a callback uses the archive", \callback());
+        addTestCase("a callback opens the next entry", \callbackStream());
+        addTestCase("a callback and passwords", \callbackPassword());
+        set_return_value(main());
+    }
+
+    # the content of the entries a, b and c
+    private string content(string name) {
+        return strmul(name + "0123456789", Size / 11);
+    }
+
+    private binary makeArchive(int method = ZIP_CM_DEFLATE) {
+        ZipFile zip();
+        map zip.addText($1, content($1), NOTHING, <ZipAddOptions>{"compression_method": method}), ("a", "b", "c");
+        return zip.toData();
+    }
+
+    private string readAll(ZipInputStream is) {
+        binary data = binary();
+        while (*binary chunk = is.read(7000)) {
+            data += chunk;
+        }
+        return data.toString("UTF-8");
+    }
+
+    private checkLost(ZipInputStream is, string name) {
+        # the message has the cause, also for each further call
+        assertThrows("ZIP-STREAM-ERROR", LostRegex, \is.read(), 100, name);
+        assertThrows("ZIP-STREAM-ERROR", LostRegex, \is.read(), 1, name);
+        assertThrows("ZIP-STREAM-ERROR", LostRegex, \is.peek(), NOTHING, name);
+    }
+
+    movingCalls() {
+        TmpDir tmp();
+        hash<string, code> calls = {
+            "read": sub (ZipFile zip) { assertEq(content("b"), zip.read("b").toString("UTF-8")); },
+            "readText": sub (ZipFile zip) { assertEq(content("b"), zip.readText("b")); },
+            "read the same entry": sub (ZipFile zip) { assertEq(content("a"), zip.readText("a")); },
+            "getEntry": sub (ZipFile zip) { assertEq("c", zip.getEntry("c").name); },
+            "hasEntry": sub (ZipFile zip) { assertTrue(zip.hasEntry("b")); },
+            "hasEntry missing": sub (ZipFile zip) { assertFalse(zip.hasEntry("x")); },
+            "read missing": sub (ZipFile zip) { assertThrows("ZIP-ERROR", "not found", \zip.read(), "x"); },
+            "openRead missing": sub (ZipFile zip) { assertThrows("ZIP-ERROR", "not found", \zip.openRead(), "x"); },
+            "count": sub (ZipFile zip) { assertEq(3, zip.count()); },
+            "entries": sub (ZipFile zip) { assertEq(("a", "b", "c"), (map $1.name, zip.entries())); },
+            "verify": sub (ZipFile zip) { assertEq((True, True, True), (map $1.valid, zip.verify())); },
+            "extractAll": sub (ZipFile zip) {
+                assertEq(3, zip.extractAll(tmp.path + "/all").extracted_count);
+                assertEq(content("a"), File::readTextFile(tmp.path + "/all/a"));
+            },
+            "extractEntries": sub (ZipFile zip) {
+                assertEq(1, zip.extractEntries(tmp.path + "/some", ("a",)).size());
+                assertEq(content("a"), File::readTextFile(tmp.path + "/some/a"));
+            },
+            "extractEntry": sub (ZipFile zip) {
+                zip.extractEntry("a", tmp.path + "/one");
+                assertEq(content("a"), File::readTextFile(tmp.path + "/one"));
+            },
+            # these look for entries, but read none
+            "extractAll without a file to write": sub (ZipFile zip) {
+                assertEq(3, zip.extractAll(tmp.path + "/all").skipped_count);
+            },
+            "extractEntries missing": sub (ZipFile zip) {
+                assertEq(0, zip.extractEntries(tmp.path + "/some", ("x",)).size());
+            },
+            "extractEntry missing": sub (ZipFile zip) {
+                assertThrows("ZIP-ERROR", "not found", \zip.extractEntry(), ("x", tmp.path + "/x"));
+            },
+        };
+        foreach hash<auto> call in (calls.pairIterator()) {
+            ZipFile zip(makeArchive());
+            ZipInputStream is = zip.openRead("a");
+            assertEq(content("a").substr(0, 100), is.read(100).toString("UTF-8"), call.key);
+            # the call itself is not affected by the stream
+            call.value(zip);
+            # the stream does not know yet
+            assertThrows("ZIP-ERROR", ActiveRegex, \zip.close(), NOTHING, call.key);
+            checkLost(is, call.key);
+            # the error finished the stream, and the archive can still be read
+            assertEq(content("b"), zip.readText("b"), call.key);
+            zip.close();
+            checkLost(is, call.key);
+        }
+    }
+
+    missingPassword() {
+        TmpDir tmp();
+        ZipFile writer();
+        writer.addText("a", content("a"));
+        writer.addText("secret", content("b"), NOTHING, <ZipAddOptions>{"password": "one"});
+        binary archive = writer.toData();
+        # all of them look at the entries before they are refused
+        hash<string, code> calls = {
+            "verify": sub (ZipFile zip) { zip.verify(); },
+            "read": sub (ZipFile zip) { zip.read("secret"); },
+            "extractAll": sub (ZipFile zip) { zip.extractAll(tmp.path + "/x"); },
+            "extractEntry": sub (ZipFile zip) { zip.extractEntry("secret", tmp.path + "/y"); },
+        };
+        foreach hash<auto> call in (calls.pairIterator()) {
+            ZipFile zip(archive);
+            ZipInputStream is = zip.openRead("a");
+            assertEq(100, is.read(100).size(), call.key);
+            assertThrows("ZIP-PASSWORD-ERROR", call.value, zip, call.key);
+            checkLost(is, call.key);
+            zip.close();
+        }
+    }
+
+    otherCalls() {
+        ZipFile zip(makeArchive());
+        ZipInputStream is = zip.openRead("a");
+        assertEq(content("a").substr(0, 100), is.read(100).toString("UTF-8"));
+        assertEq(NOTHING, zip.comment());
+        assertEq(NOTHING, zip.path());
+        zip.setPassword("new");
+        zip.setPassword(NOTHING);
+        assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+        # refused before the entry is looked for
+        assertThrows("ZIP-SECURITY-ERROR", \zip.extractEntry(), ("../a", "a"));
+        assertThrows("ZIP-ERROR", \zip.addText(), ("d", "d"));
+        assertEq(content("a").substr(100), readAll(is));
+        zip.close();
+    }
+
+    secondStream() {
+        foreach int method in (ZIP_CM_STORE, ZIP_CM_DEFLATE) {
+            ZipFile zip(makeArchive(method));
+            ZipInputStream a = zip.openRead("a");
+            assertEq(content("a").substr(0, 100), a.read(100).toString("UTF-8"));
+            ZipInputStream b = zip.openRead("b");
+            assertThrows("ZIP-ERROR", "2 active stream", \zip.close());
+            assertEq(content("b").substr(0, 100), b.read(100).toString("UTF-8"));
+            # the first stream gives out no byte of the second entry, and does not move it
+            checkLost(a, "a");
+            assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+            assertEq(content("b").substr(100), readAll(b));
+            zip.close();
+        }
+    }
+
+    destruction() {
+        # with and without a read() that reported the loss before
+        foreach bool reported in (False, True) {
+            ZipFile zip(makeArchive());
+            ZipInputStream a = zip.openRead("a");
+            ZipInputStream b = zip.openRead("b");
+            assertEq(content("b").substr(0, 100), b.read(100).toString("UTF-8"));
+            if (reported) {
+                checkLost(a, "a");
+            }
+            delete a;
+            assertThrows("ZIP-ERROR", ActiveRegex, \zip.close());
+            assertEq(content("b").substr(100), readAll(b));
+            zip.close();
+        }
+        # the stream that has the place is destroyed first
+        ZipFile zip(makeArchive());
+        ZipInputStream a = zip.openRead("a");
+        ZipInputStream b = zip.openRead("b");
+        delete b;
+        checkLost(a, "a");
+        zip.close();
+    }
+
+    peekedByte() {
+        ZipFile zip(makeArchive());
+        ZipInputStream is = zip.openRead("a");
+        assertEq(ord("a"), is.peek());
+        assertEq(3, zip.count());
+        # the byte was read before
+        assertEq(ord("a"), is.peek());
+        assertEq("a", is.read(1).toString("UTF-8"));
+        checkLost(is, "a");
+        zip.close();
+    }
+
+    sameEntry() {
+        ZipFile zip(makeArchive());
+        ZipInputStream first = zip.openRead("a");
+        assertEq(100, first.read(100).size());
+        ZipInputStream second = zip.openRead("a");
+        checkLost(first, "first");
+        assertEq(content("a"), readAll(second));
+        zip.close();
+    }
+
+    finishedStream() {
+        ZipFile zip(makeArchive());
+        ZipInputStream a = zip.openRead("a");
+        assertEq(content("a"), readAll(a));
+        ZipInputStream b = zip.openRead("b");
+        # the end is still the end
+        assertEq(NOTHING, a.read(1));
+        assertEq(-1, a.peek());
+        delete a;
+        assertEq(content("b"), readAll(b));
+        zip.close();
+    }
+
+    damagedEntry() {
+        ZipFile writer();
+        writer.addText("a", content("a"), NOTHING, <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        writer.addText("b", content("b"));
+        string hex = writer.toData().toHex();
+        # the first byte of the content
+        splice hex, 31 * 2, 2, "58";
+        ZipFile zip(parse_hex_string(hex));
+        ZipInputStream b = zip.openRead("b");
+        assertEq(100, b.read(100).size());
+        ZipInputStream a = zip.openRead("a");
+        checkLost(b, "b");
+        assertThrows("ZIP-STREAM-ERROR", "damaged", \readAll(), a);
+        # the cause does not change with calls after the error
+        assertEq(content("b"), zip.readText("b"));
+        assertThrows("ZIP-STREAM-ERROR", "not open", \a.read(), 1);
+        zip.close();
+    }
+
+    callback() {
+        TmpDir tmp();
+        ZipFile zip(makeArchive());
+        list<string> names();
+        hash<ZipExtractResult> result = zip.extractAll(tmp.path + "/x", <ZipExtractOptions>{
+            "entry_callback": sub (string name) {
+                push names, name;
+                assertEq(content("c"), zip.readText("c"));
+                assertEq(3, zip.count());
+                # an extraction in an extraction
+                zip.extractEntry("b", tmp.path + "/b-" + name);
+            },
+        });
+        assertEq(("a", "b", "c"), names);
+        assertEq(3, result.extracted_count);
+        foreach string name in ("a", "b", "c") {
+            assertEq(content(name), File::readTextFile(tmp.path + "/x/" + name));
+            assertEq(content("b"), File::readTextFile(tmp.path + "/b-" + name));
+        }
+        zip.close();
+    }
+
+    callbackStream() {
+        TmpDir tmp();
+        ZipFile zip(makeArchive());
+        list<ZipInputStream> streams();
+        # the stream has read a part of the entry that is written next
+        zip.extractAll(tmp.path + "/x", <ZipExtractOptions>{
+            "entry_callback": sub (string name) {
+                ZipInputStream is = zip.openRead(name);
+                assertEq(100, is.read(100).size());
+                push streams, is;
+            },
+        });
+        foreach string name in ("a", "b", "c") {
+            assertEq(content(name), File::readTextFile(tmp.path + "/x/" + name));
+        }
+        assertEq(3, streams.size());
+        map checkLost($1, "stream"), streams;
+        zip.close();
+    }
+
+    callbackPassword() {
+        TmpDir tmp();
+        ZipFile writer();
+        map writer.addText($1.key, content($1.key), NOTHING, <ZipAddOptions>{
+            "password": $1.value,
+            "encryption_method": ZIP_EM_AES_256,
+        }), {"a": "one", "b": "one", "c": "two"}.pairIterator();
+        ZipFile zip(writer.toData());
+        zip.setPassword("two");
+        # the password of the extraction is not that of the archive
+        zip.extractEntries(tmp.path + "/x", ("a", "b"), <ZipExtractOptions>{
+            "password": "one",
+            "entry_callback": sub (string name) {
+                assertEq(content("c"), zip.readText("c"));
+                assertThrows("ZIP-PASSWORD-ERROR", \zip.readText(), "a");
+            },
+        });
+        assertEq(content("a"), File::readTextFile(tmp.path + "/x/a"));
+        assertEq(content("b"), File::readTextFile(tmp.path + "/x/b"));
+        assertEq(content("c"), zip.readText("c"));
+        zip.close();
+    }
+}

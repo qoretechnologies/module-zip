@@ -27,12 +27,13 @@
 #include "ZipInputStream.h"
 #include "QoreZipFile.h"
 
-ZipInputStream::ZipInputStream(QoreZipFile* p, void* r, bool has_password, const std::string& name, ExceptionSink* xsink)
-    : parent(p), entry(r, has_password), entry_name(name), entry_open(false), eof(false), peek_byte(-2) {
+ZipInputStream::ZipInputStream(QoreZipFile* p, const std::string& name, ExceptionSink* xsink)
+    : parent(p), entry(p->reader, !p->password.empty(), &p->reader_user), entry_name(name), entry_open(false),
+      eof(false), peek_byte(-2) {
     // The archive must outlive the stream, also if the ZipFile object is destroyed first
     parent->ref();
     mz_zip_file* info = nullptr;
-    int32_t err = mz_zip_reader_entry_get_info(r, &info);
+    int32_t err = mz_zip_reader_entry_get_info(parent->reader, &info);
     if (err == MZ_OK) {
         encrypted = info->flag & MZ_ZIP_FLAG_ENCRYPTED;
         // Open the entry for reading
@@ -48,7 +49,11 @@ ZipInputStream::ZipInputStream(QoreZipFile* p, void* r, bool has_password, const
 }
 
 ZipInputStream::~ZipInputStream() {
-    finish();
+    // a stream that is not counted has closed its entry
+    if (counted) {
+        QoreAutoRWWriteLocker lock(parent->rwlock);
+        finish();
+    }
     ExceptionSink xsink;
     parent->deref(&xsink);
 }
@@ -59,6 +64,15 @@ void ZipInputStream::finish() {
         counted = false;
         // The archive can be closed from here on: the reader must not be used any more
         parent->derefStream();
+    }
+}
+
+void ZipInputStream::raiseNotOpen(ExceptionSink* xsink) const {
+    if (lost) {
+        xsink->raiseException("ZIP-STREAM-ERROR", "cannot read entry '%s': another call has used the archive since the "
+            "stream was opened, and an archive has only one read position", entry_name.c_str());
+    } else {
+        xsink->raiseException("ZIP-STREAM-ERROR", "stream is not open");
     }
 }
 
@@ -76,6 +90,14 @@ int32_t ZipInputStream::raiseError(int32_t err, const char* what, ExceptionSink*
 }
 
 int32_t ZipInputStream::readEntry(void* ptr, int64 limit, ExceptionSink* xsink) {
+    QoreAutoRWWriteLocker lock(parent->rwlock);
+    if (entry.lost()) {
+        lost = true;
+        entry_open = false;
+        finish();
+        raiseNotOpen(xsink);
+        return -1;
+    }
     int32_t rc = entry.read(ptr, static_cast<int32_t>(std::min<int64>(limit, INT32_MAX)));
     if (rc > 0 && entry.complete()) {
         // at the end or longer than it should be
@@ -114,7 +136,7 @@ int64 ZipInputStream::read(void* ptr, int64 limit, ExceptionSink* xsink) {
         return total_read;
     }
     if (!entry_open) {
-        xsink->raiseException("ZIP-STREAM-ERROR", "stream is not open");
+        raiseNotOpen(xsink);
         return 0;
     }
 
@@ -132,7 +154,7 @@ int64 ZipInputStream::peek(ExceptionSink* xsink) {
         return -1;
     }
     if (!entry_open) {
-        xsink->raiseException("ZIP-STREAM-ERROR", "stream is not open");
+        raiseNotOpen(xsink);
         return -2;
     }
 
