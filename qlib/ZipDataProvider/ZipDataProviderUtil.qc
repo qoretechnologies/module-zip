@@ -71,7 +71,7 @@ public namespace ZipDataProvider {
         @param field the name of the request field, for the error message
         @param location the location; no check is made if it is not set
 
-        @throw LOCATION-ERROR the options of the location cannot be parsed
+        @throw LOCATION-ERROR, PARSE-ERROR the options of the location cannot be parsed or are not literal values
         @throw PERMISSION-DENIED the calling code is restricted from a functional domain of the location's handler
     */
     sub zip_check_caller_location(string field, auto location) {
@@ -79,7 +79,8 @@ public namespace ZipDataProvider {
             return;
         }
         string loc = location;
-        string scheme = (loc =~ x/^(\w+):\/\//)[0] ?? "file";
+        # the scheme as FileLocationHandler reads it
+        string scheme = (loc =~ x/^([A-Za-z0-9_][A-Za-z0-9_+.-]*):\/\//)[0] ?? "file";
         AbstractFileLocationHandler handler;
         try {
             handler = FileLocationHandler::getHandler(scheme);
@@ -91,29 +92,18 @@ public namespace ZipDataProvider {
             rethrow;
         }
         # the options at the end of the location, as FileLocationHandler takes them
-        *hash<auto> opts;
-        *string opt_str = (loc =~ x/((?:{).*(?:}))$/)[0];
-        if (opt_str) {
-            auto v = parse_to_qore_value(opt_str);
-            if (v.typeCode() == NT_HASH) {
-                opts = v;
-            } else if (v.strp()) {
-                opts = {v: True};
-            } else {
-                throw "LOCATION-ERROR", sprintf("the options of the location in the %y field of the request cannot be "
-                    "parsed", field);
-            }
-        }
+        *hash<auto> opts = get_location_options(loc);
         int dom = handler.getCallerDomains(scheme, opts);
         if (dom && SandboxManager::isLentToRestricted(dom)) {
             throw "PERMISSION-DENIED", sprintf("the %y field of the request cannot be used: the calling code is "
                 "restricted from a functional domain of the handler of %y locations", field, scheme);
         }
-        # the handler of conn locations has no domains of its own and gives the options that the caller adds to the
-        # handler that it resolves the location to, which judges the calling code as
-        # SandboxManager::isCallerRestricted() does; for the code that a host-created provider was lent to, which that
-        # does not see, the options are refused here if that code is restricted from the file system or the network
-        if (!dom && opts && (scheme == "conn" || scheme == "connection")
+        # the domains of a conn location are only those of the options that name a file or a proxy; its handler gives
+        # the options that the caller adds to the handler that it resolves the location to, which judges the calling
+        # code as SandboxManager::isCallerRestricted() does; for the code that a host-created provider was lent to,
+        # which that does not see, any options are refused here if that code is restricted from the file system or the
+        # network
+        if (opts && (scheme == "conn" || scheme == "connection")
                 && ((SandboxManager::isLentToRestricted(DOM_FILESYSTEM)
                         && !SandboxManager::isCallerRestricted(DOM_FILESYSTEM))
                     || (SandboxManager::isLentToRestricted(DOM_NETWORK)
