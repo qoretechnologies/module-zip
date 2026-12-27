@@ -89,9 +89,11 @@ file(COPY "${QORE_MINIZIP_SOURCE_DIR}/" DESTINATION "${MINIZIP_SRC_DIR}"
 # mz_strm_buf.c after 4.2.2).
 # minizip-aes-version.patch: AES entries are written in version 2, and encrypted entries without the hash field.
 # minizip-aes-strength.patch: the writer uses the given AES strength for files and directories, too.
+# minizip-writer-hash.patch: the hash of an entry that cannot be opened or written is freed. It is the part of
+# https://github.com/zlib-ng/minizip-ng/pull/1122 for this; remove the patch with a minizip-ng release that has it.
 foreach(QORE_MINIZIP_PATCH openssl-3.2-fix.patch minizip-memory-bounds.patch minizip-zstd-discovery.patch
         minizip-aes-auth.patch minizip-writer-close.patch minizip-aes-version.patch
-        minizip-aes-strength.patch)
+        minizip-aes-strength.patch minizip-writer-hash.patch)
     find_program(QORE_PATCH_EXECUTABLE patch REQUIRED)
     # A failed forward dry-run can mean either already applied or incompatible.
     # Verify the reverse patch before accepting an already patched source copy.

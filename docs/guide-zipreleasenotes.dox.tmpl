@@ -39,6 +39,8 @@
       @ref Qore::Zip::ZipEntryInfo is 0 for them; entries of version 1 are read as before
     - @ref Qore::Zip::ZipFile::addFile() and @ref Qore::Zip::ZipFile::addPath() use the given AES strength; before, they
       used AES-256 for each of them
+    - adding an entry that cannot be opened for writing, for example with an unsupported compression method, does not
+      lose memory any more
 
     @section zip_1_1 zip Module Version 1.1
     - @ref Qore::Zip::ZipOutputStream buffers an entry until explicit close() and discards it on destruction

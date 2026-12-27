@@ -13,6 +13,7 @@ class WriterTest inherits QUnit::Test {
     constructor() : Test("zipWriter", "1.0") {
         addTestCase("discard unfinished output", \discard());
         addTestCase("explicit completion", \complete());
+        addTestCase("entries that cannot be opened", \failedEntries());
         set_return_value(main());
     }
 
@@ -59,6 +60,30 @@ class WriterTest inherits QUnit::Test {
         ZipFile reader(path, "r");
         assertTrue(reader.hasEntry("empty"));
         assertEq("", reader.readText("empty"));
+        reader.close();
+    }
+
+    # each call must also free what it allocated: 20 of them lost 4,160 bytes, which valgrind shows
+    failedEntries() {
+        TmpDir dir("entry-");
+        string path = dir.path + "/test.zip";
+        ZipFile archive(path, "w");
+        archive.addText("before", "one");
+        for (int i = 0; i < 20; ++i) {
+            assertThrows("ZIP-ERROR", "failed to add entry", \archive.addText(),
+                ("bad" + i, "data", NOTHING, <ZipAddOptions>{"compression_method": 77}));
+        }
+        # the archive can still be written
+        archive.addText("after", "two");
+        archive.addText("encrypted", "three", NOTHING, <ZipAddOptions>{"password": "p"});
+        archive.close();
+
+        ZipFile reader(path, "r");
+        assertEq(("before", "after", "encrypted"), (map $1.name, reader.entries()));
+        assertEq("one", reader.readText("before"));
+        assertEq("two", reader.readText("after"));
+        reader.setPassword("p");
+        assertEq("three", reader.readText("encrypted"));
         reader.close();
     }
 }
