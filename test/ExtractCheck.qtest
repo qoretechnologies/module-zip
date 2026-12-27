@@ -60,6 +60,13 @@ public class ExtractCheckTest inherits QUnit::Test {
         addTestCase("the entry callback", \callbackTest());
         addTestCase("permissions and content", \contentTest());
         addTestCase("the password of a call is for the call", \passwordTest());
+        addTestCase("damaged content", \damagedTest());
+        addTestCase("damaged encrypted content", \damagedEncryptedTest());
+        addTestCase("encrypted content without a password", \noPasswordTest());
+        addTestCase("an archive that cannot be written to its end", \limitedTest());
+        addTestCase("the new file of a changed archive", \newFileTest());
+        addTestCase("empty content in a new archive", \emptyContentTest());
+        addTestCase("a stream checks its entry at the end", \streamEndTest());
         addTestCase("sandboxed Program", \sandboxTest());
 
         set_return_value(main());
@@ -801,6 +808,411 @@ public class ExtractCheckTest inherits QUnit::Test {
         archive.setPassword("invented");
         archive.extractEntry("secret.txt", dir + "/dest/one");
         assertEq("secret", File::readTextFile(dir + "/dest/one"), "one entry");
+    }
+
+    private static int lsb(binary data, int pos, int size) {
+        int rv = 0;
+        for (int i = size - 1; i >= 0; --i) {
+            rv = rv * 256 + data[pos + i];
+        }
+        return rv;
+    }
+
+    #! changes one byte of an archive that has one entry and no comment
+    private static binary damage(binary data, string what) {
+        # the last six bytes of the end record: the offset of the directory and the length of the comment
+        int cd = lsb(data, data.size() - 6, 4);
+        # the content is behind the local header, its name and its extra field
+        int content = 30 + lsb(data, 26, 2) + lsb(data, 28, 2);
+        int stored_size = lsb(data, cd + 20, 4);
+        hash<string, int> places = {
+            "first byte": content,
+            "last byte": content + stored_size - 1,
+            # AES: the code is the last 10 bytes, and the encrypted data ends before it
+            "last encrypted byte": content + stored_size - 11,
+            "code": content + stored_size - 10,
+            "checksum": cd + 16,
+            "size": cd + 24,
+            # makes 28928 bytes of 160000
+            "size, third byte": cd + 26,
+        };
+        int pos = places{what};
+        return data.substr(0, pos) + parse_hex_string(sprintf("%02x", data[pos] ^ (what =~ /third/ ? 2 : 1))) + data.substr(pos + 1);
+    }
+
+    #! every way that gives out, copies or checks the content of the entry "a.txt"
+    private hash<string, code> contentWays(binary data, *string password) {
+        # these take the password of the call
+        *hash<ZipExtractOptions> opts = password ? <ZipExtractOptions>{"password": password} : NOTHING;
+        code open = ZipFile sub () {
+            ZipFile zip(data);
+            if (password) {
+                zip.setPassword(password);
+            }
+            return zip;
+        };
+        return {
+            "read": auto sub () { return open().read("a.txt").toString(); },
+            "readText": auto sub () { return open().readText("a.txt"); },
+            "stream": auto sub () {
+                ZipFile zip = open();
+                ZipInputStream is = zip.openRead("a.txt");
+                string rv = is.read(1024 * 1024).toString();
+                # an entry that is shorter than it should be shows it here
+                assertNothing(is.read(1), "stream: end");
+                return rv;
+            },
+            "stream in parts": auto sub () {
+                ZipFile zip = open();
+                ZipInputStream is = zip.openRead("a.txt");
+                binary rv = binary();
+                while (*binary part = is.read(7)) {
+                    rv += part;
+                }
+                return rv.toString();
+            },
+            "stream with peek": auto sub () {
+                ZipFile zip = open();
+                ZipInputStream is = zip.openRead("a.txt");
+                binary rv = binary();
+                while (is.peek() >= 0) {
+                    rv += is.read(1);
+                }
+                return rv.toString();
+            },
+            "extractAll": auto sub () {
+                string dir = scene() + "/dest";
+                on_error assertEq((), tree(dir), "extractAll: no part of a damaged file stays");
+                open().extractAll(dir, opts);
+                return File::readTextFile(dir + "/a.txt");
+            },
+            "extractEntries": auto sub () {
+                string dir = scene() + "/dest";
+                on_error assertEq((), tree(dir), "extractEntries: no part of a damaged file stays");
+                open().extractEntries(dir, ("a.txt",), opts);
+                return File::readTextFile(dir + "/a.txt");
+            },
+            "extractEntry": auto sub () {
+                string dir = scene() + "/dest";
+                on_error assertEq((), tree(dir), "extractEntry: no part of a damaged file stays");
+                open().extractEntry("a.txt", dir + "/a.txt");
+                return File::readTextFile(dir + "/a.txt");
+            },
+            "recompress": auto sub () {
+                string path = scene() + "/a.zip";
+                File f();
+                f.open2(path, O_CREAT | O_WRONLY);
+                f.write(data);
+                f.close();
+                on_error {
+                    assertEq(data, File::readBinaryFile(path), "recompress: the archive stays as it was");
+                    assertEq(("a.zip", "dest", "outside"), tree(dirname(path)), "recompress: no other file stays");
+                }
+                ZipFile::recompress(path, ZIP_CM_DEFLATE, 6, password, password ? ZIP_EM_TRAD_PKWARE : ZIP_EM_NONE);
+                ZipFile zip(path, "r");
+                if (password) {
+                    zip.setPassword(password);
+                }
+                return zip.readText("a.txt");
+            },
+        };
+    }
+
+    #! all ways refuse the content, and verify() reports it
+    private contentRefused(string what, binary data, string err, *string password) {
+        foreach hash<auto> way in (contentWays(data, password).pairIterator()) {
+            string expected = err == "ZIP-ERROR" && way.key =~ /^stream/ ? "ZIP-STREAM-ERROR" : err;
+            assertThrows(expected, way.value, NOTHING, what + ": " + way.key);
+        }
+        list<hash<ZipVerifyResult>> l = new ZipFile(data).verify(password
+            ? <ZipExtractOptions>{"password": password}
+            : NOTHING);
+        assertEq((1, False), (l.size(), l[0].valid), what + ": verify");
+    }
+
+    private contentGood(string what, binary data, string text, *string password) {
+        foreach hash<auto> way in (contentWays(data, password).pairIterator()) {
+            assertEq(text, way.value(), what + ": " + way.key);
+        }
+    }
+
+    damagedTest() {
+        hash<string, int> methods = {
+            "store": ZIP_CM_STORE,
+            "deflate": ZIP_CM_DEFLATE,
+            "bzip2": ZIP_CM_BZIP2,
+            "lzma": ZIP_CM_LZMA,
+            "zstd": ZIP_CM_ZSTD,
+            "xz": ZIP_CM_XZ,
+        };
+        foreach hash<auto> method in (methods.pairIterator()) {
+            # one that fits in every buffer, one that does not, and an empty one
+            foreach string text in ("the content of the file", strmul("0123456789abcdef", 10000), "") {
+                ZipFile zip();
+                zip.addText("a.txt", text, NOTHING, <ZipAddOptions>{"compression_method": method.value});
+                binary data = zip.toData();
+                string what = sprintf("%s, %d bytes", method.key, text.size());
+                contentGood(what, data, text);
+                contentRefused(what + ", checksum", damage(data, "checksum"), "ZIP-ERROR");
+                contentRefused(what + ", size", damage(data, "size"), "ZIP-ERROR");
+                if (method.value == ZIP_CM_STORE && text) {
+                    contentRefused(what + ", first byte", damage(data, "first byte"), "ZIP-ERROR");
+                    contentRefused(what + ", last byte", damage(data, "last byte"), "ZIP-ERROR");
+                }
+            }
+        }
+
+        {
+            # an entry that is not encrypted has a checksum, also with the extra field of AES entries
+            binary data = parse_hex_string("504b030414000000000000002100739d676b0b0000000b00000005000b00612e74787401990700020041"
+                + "4503000074686520636f6e74656e74504b0102140314000000000000002100739d676b0b0000000b0000"
+                + "0005000b000000000000000000800100000000612e7478740199070002004145030000504b0506000000"
+                + "00010001003e000000390000000000");
+            contentGood("AES field", data, "the content");
+            contentRefused("AES field, first byte", damage(data, "first byte"), "ZIP-ERROR");
+            contentRefused("AES field, checksum", damage(data, "checksum"), "ZIP-ERROR");
+        }
+    }
+
+    damagedEncryptedTest() {
+        hash<string, int> methods = {
+            "old encryption": ZIP_EM_TRAD_PKWARE,
+            "AES-128": ZIP_EM_AES_128,
+            "AES-192": ZIP_EM_AES_192,
+            "AES-256": ZIP_EM_AES_256,
+        };
+        foreach hash<auto> method in (methods.pairIterator()) {
+            foreach int cm in (ZIP_CM_STORE, ZIP_CM_DEFLATE) {
+                foreach string text in ("the content of the file", strmul("0123456789abcdef", 10000)) {
+                    ZipFile zip();
+                    zip.addText("a.txt", text, NOTHING, <ZipAddOptions>{
+                        "compression_method": cm,
+                        "password": "invented",
+                        "encryption_method": method.value,
+                    });
+                    binary data = zip.toData();
+                    string what = sprintf("%s, method %d, %d bytes", method.key, cm, text.size());
+                    contentGood(what, data, text, "invented");
+                    contentRefused(what + ", size", damage(data, "size"), "ZIP-PASSWORD-ERROR", "invented");
+                    if (method.value == ZIP_EM_TRAD_PKWARE) {
+                        contentRefused(what + ", checksum", damage(data, "checksum"), "ZIP-PASSWORD-ERROR",
+                            "invented");
+                    } else {
+                        contentRefused(what + ", code", damage(data, "code"), "ZIP-PASSWORD-ERROR", "invented");
+                        contentRefused(what + ", last byte", damage(data, "last encrypted byte"),
+                            "ZIP-PASSWORD-ERROR", "invented");
+                    }
+                }
+            }
+        }
+    }
+
+    noPasswordTest() {
+        hash<string, int> methods = {
+            "old encryption": ZIP_EM_TRAD_PKWARE,
+            "AES-256": ZIP_EM_AES_256,
+            "AES-256, no checksum": ZIP_EM_AES_256,
+        };
+        foreach hash<auto> method in (methods.pairIterator()) {
+            foreach string text in ("the content of the file", "") {
+                ZipFile zip();
+                zip.addText("a.txt", text, NOTHING, <ZipAddOptions>{
+                    "compression_method": ZIP_CM_STORE,
+                    "password": "invented",
+                    "encryption_method": method.value,
+                });
+                binary data = zip.toData();
+                if (method.key =~ /no checksum/) {
+                    # as other programs write them: version 2 of the AES entries has the authentication code only
+                    data = patch(data, <0199070001004145>, <0199070002004145>);
+                    # and there is no field with a hash of the content; the new ID is not known
+                    data = patch(data, <511a240017002000>, <511b240017002000>);
+                }
+                # the size of the content becomes the one of the encrypted data: only the password is missing then
+                int cd = lsb(data, data.size() - 6, 4);
+                binary fits = data.substr(0, cd + 24) + data.substr(cd + 20, 4) + data.substr(cd + 28);
+                hash<ZipEntryInfo> info = new ZipFile(fits).getEntry("a.txt");
+                assertEq(info.compressed_size, info.size);
+                foreach binary archive in (data, fits) {
+                    string what = sprintf("%s, %d bytes, size %d", method.key, text.size(),
+                        new ZipFile(archive).getEntry("a.txt").size);
+                    foreach hash<auto> way in (contentWays(archive).pairIterator()) {
+                        assertThrows("ZIP-PASSWORD-ERROR", way.value, NOTHING, what + ": " + way.key);
+                    }
+                    assertThrows("ZIP-PASSWORD-ERROR", \(new ZipFile(archive)).verify(), NOTHING, what + ": verify");
+                }
+            }
+        }
+    }
+
+    #! runs code with an archive in a process that cannot write more than 8 KiB to a file; returns its error
+    private string runLimited(string code_str, string path, int size) {
+        string script = path + ".q";
+        File f();
+        f.open2(script, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write("%new-style\n%enable-all-warnings\n%requires zip\n"
+            "string path = shift ARGV;\n"
+            "string text = strmul('0123456789', int(shift ARGV) / 10);\n"
+            "try { " + code_str + " print('OK'); }\n"
+            "catch (hash<ExceptionInfo> ex) { print(ex.err); }\n");
+        f.close();
+        on_exit unlink(script);
+        # in units of 512 or 1024 bytes
+        string qore_bin = ENV.QORE_BIN ?? ENV.QORE_BINARY ?? QORE_ARGV[0] ?? "qore";
+        return backquote(sprintf("trap '' XFSZ; ulimit -f 8; '%s' '%s' '%s' %d", qore_bin, script, path, size));
+    }
+
+    limitedTest() {
+        assertThrows("ZIP-ERROR", "failed to open archive", \ZipFile::recompress(), (root + "/missing.zip", ZIP_CM_STORE));
+        hash<string, string> ways = {
+            "close": "ZipFile zip(path, 'w'); zip.addText('a.txt', text, NOTHING, <ZipAddOptions>{'compression_method': "
+                "ZIP_CM_STORE}); zip.close();",
+            "recompress": "ZipFile::recompress(path, ZIP_CM_STORE);",
+            "replaceEntries": "ZipFile::replaceEntries(path, {'b.txt': binary(text)});",
+            "replaceEntries, copy": "ZipFile::replaceEntries(path, NOTHING, ('b.txt',));",
+        };
+        # one that fits; one whose data is written with the end of the archive; one whose data does not fit
+        foreach int size in (1000, 20000, 400000) {
+            foreach hash<auto> way in (ways.pairIterator()) {
+                string what = sprintf("%s, %d bytes", way.key, size);
+                string dir = scene();
+                string path = dir + "/a.zip";
+                {
+                    ZipFile zip(path, "w");
+                    # stored if it is copied, so that the copy has the same size
+                    zip.addText("a.txt", strmul("0123456789", size / 10), NOTHING, <ZipAddOptions>{
+                        "compression_method": way.key =~ /copy/ ? ZIP_CM_STORE : ZIP_CM_DEFLATE,
+                    });
+                    zip.addText("b.txt", "b", NOTHING, <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+                    zip.close();
+                }
+                binary data = File::readBinaryFile(path);
+                assertEq(size == 1000 ? "OK" : "ZIP-ERROR", runLimited(way.value, path, size), what);
+                assertEq(("a.zip", "dest", "outside"), tree(dir), what + ": no other file stays");
+                if (size == 1000) {
+                    assertEq((), (select new ZipFile(path, "r").verify(), !$1.valid), what);
+                } else if (way.key != "close") {
+                    assertEq(data, File::readBinaryFile(path), what + ": the archive stays as it was");
+                }
+            }
+        }
+    }
+
+    newFileTest() {
+        hash<string, code> ways = {
+            "recompress": sub (string path) { ZipFile::recompress(path, ZIP_CM_STORE); },
+            "replaceEntries": sub (string path) { ZipFile::replaceEntries(path, {"a.txt": binary("new")}); },
+        };
+        foreach hash<auto> way in (ways.pairIterator()) {
+            string dir = scene();
+            string path = dir + "/a.zip";
+            {
+                ZipFile zip(path, "w");
+                zip.addText("a.txt", "a");
+                zip.close();
+            }
+            # what is there already is not touched
+            File f();
+            f.open2(dir + "/outside/file", O_CREAT | O_WRONLY);
+            f.write("outside");
+            f.close();
+            symlink(dir + "/outside/file", path + ".tmp");
+            # an archive that nobody can write is replaced as well, as the directory can be written
+            foreach int mode in (0444, 0400, 0640, 0604) {
+                chmod(path, mode);
+                way.value(path);
+                assertEq(mode, hlstat(path).mode & 07777, way.key + ": permissions");
+                assertEq(way.key == "recompress" ? "a" : "new", new ZipFile(path, "r").readText("a.txt"),
+                    sprintf("%s, mode %04o: content", way.key, mode));
+            }
+            assertEq("REGULAR", hlstat(path).type, way.key);
+            assertEq("outside", File::readTextFile(dir + "/outside/file"), way.key);
+            assertEq(dir + "/outside/file", readlink(path + ".tmp"), way.key);
+            assertEq(("a.zip", "a.zip.tmp", "dest", "outside", "outside/file"), tree(dir), way.key);
+
+            # the new file is made next to the archive
+            Program p(PO_NEW_STYLE | PO_STRICT_ARGS | PO_REQUIRE_TYPES);
+            p.loadModule("zip");
+            p.parse("
+                sub recompress(string path) { ZipFile::recompress(path, ZIP_CM_STORE); }
+                sub replaceEntries(string path) { ZipFile::replaceEntries(path, {'a.txt': binary('new')}); }",
+                "sandbox");
+            SandboxManager sm();
+            sm.setFilesystemDefaultPolicy(False);
+            sm.addFilesystemAllowedPath(path, QSEC_ALL);
+            p.setSandboxManager(sm);
+            binary data = File::readBinaryFile(path);
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), (way.key, path), way.key + ": archive only");
+            assertEq(data, File::readBinaryFile(path), way.key);
+            sm.addFilesystemAllowedPath(dir, QSEC_ALL);
+            p.callFunction(way.key, path);
+            assertEq(("a.zip", "a.zip.tmp", "dest", "outside", "outside/file"), tree(dir), way.key);
+        }
+    }
+
+    emptyContentTest() {
+        string path = scene() + "/a.zip";
+        {
+            ZipFile zip(path, "w");
+            zip.addText("a.txt", "a");
+            zip.add("empty", binary());
+            zip.close();
+        }
+        ZipFile::recompress(path, ZIP_CM_STORE);
+        assertEq(binary(), new ZipFile(path, "r").read("empty"));
+        ZipFile::replaceEntries(path, {"a.txt": binary()});
+        ZipFile zip(path, "r");
+        assertEq((binary(), binary()), (zip.read("a.txt"), zip.read("empty")));
+    }
+
+    streamEndTest() {
+        foreach int cm in (ZIP_CM_STORE, ZIP_CM_DEFLATE) {
+            # not more is given out than the archive says
+            ZipFile zip();
+            zip.addText("a.txt", strmul("0123456789abcdef", 10000), NOTHING,
+                <ZipAddOptions>{"compression_method": cm});
+            ZipFile bad(damage(zip.toData(), "size, third byte"));
+            assertEq(28928, bad.getEntry("a.txt").size);
+            ZipInputStream is = bad.openRead("a.txt");
+            int size = 0;
+            assertThrows("ZIP-STREAM-ERROR", "the data is damaged", sub () {
+                while (*binary part = is.read(1000)) {
+                    size += part.size();
+                }
+            });
+            assertEq(28000, size);
+        }
+
+        string text = "the content of the file";
+        ZipFile zip();
+        zip.addText("a.txt", text, NOTHING, <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        zip.addText("b.txt", "another one");
+        binary right = zip.toData();
+        binary data = patch(right, binary("the content of"), binary("the c0ntent of"));
+
+        ZipFile bad(data);
+        {
+            # the parts before the last one are given out before the check is possible
+            ZipInputStream is = bad.openRead("a.txt");
+            assertEq("the c0ntent", is.read(11).toString());
+            assertThrows("ZIP-STREAM-ERROR", "the data is damaged", \is.read(), 100);
+            assertThrows("ZIP-STREAM-ERROR", "not open", \is.read(), 100);
+            assertThrows("ZIP-STREAM-ERROR", "not open", \is.peek());
+        }
+        {
+            # a stream that is not read to its end is not checked
+            ZipInputStream is = bad.openRead("a.txt");
+            assertEq(ord("t"), is.peek());
+            assertEq("the", is.read(3).toString());
+        }
+        # the archive can still be used
+        assertEq("another one", bad.readText("b.txt"));
+
+        ZipFile good(right);
+        ZipInputStream is = good.openRead("a.txt");
+        assertEq(text, is.read(text.size()).toString());
+        assertEq(-1, is.peek());
+        assertNothing(is.read(1));
     }
 
     sandboxTest() {

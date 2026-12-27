@@ -413,14 +413,19 @@ ZipFile::destructor() {
 }
 
 //! Closes the archive
-/** @throw ZIP-ERROR error closing the archive
+/** The end of a new archive is written here. The archive is closed also if an exception is raised.
+
+    @throw ZIP-ERROR error closing the archive, for example if its end cannot be written; the archive is not complete
+        then
 */
 nothing ZipFile::close() {
     zf->close(xsink);
 }
 
 //! Returns the archive as binary data (for in-memory archives)
-/** @return the archive as binary data
+/** The end of a new archive is written here. The archive is closed then, also if this fails.
+
+    @return the archive as binary data
 
     @throw ZIP-ERROR error getting archive data or archive not in memory mode
 */
@@ -462,7 +467,9 @@ bool ZipFile::hasEntry(string name) [flags=NAMED_ARGS] {
 
     @return the entry content as binary data
 
-    @throw ZIP-ERROR error reading entry or entry not found
+    @throw ZIP-ERROR error reading entry or entry not found, or the size or the checksum of the content is wrong
+    @throw ZIP-PASSWORD-ERROR the entry is encrypted, and there is no password, the password is wrong, or the data is
+        damaged
 */
 binary ZipFile::read(string name) [flags=NAMED_ARGS] {
     return zf->read(name->c_str(), xsink);
@@ -474,7 +481,9 @@ binary ZipFile::read(string name) [flags=NAMED_ARGS] {
 
     @return the entry content as a string
 
-    @throw ZIP-ERROR error reading entry or entry not found
+    @throw ZIP-ERROR error reading entry or entry not found, or the size or the checksum of the content is wrong
+    @throw ZIP-PASSWORD-ERROR the entry is encrypted, and there is no password, the password is wrong, or the data is
+        damaged
 */
 string ZipFile::readText(string name, *string encoding) [flags=NAMED_ARGS] {
     return zf->readText(name->c_str(), encoding ? encoding->c_str() : nullptr, xsink);
@@ -660,7 +669,7 @@ nothing ZipFile::addPath(string path, *string root_path, *hash<ZipAddOptions> op
     @return a hash with \c success (bool), \c replaced_count, \c deleted_count, and
         \c copied_count fields
 
-    @throw ZIP-ERROR error processing the archive
+    @throw ZIP-ERROR error processing the archive; it stays as it is then
 
     @par Example:
     @code{.py}
@@ -714,7 +723,9 @@ static hash<ZipDiffResult> ZipFile::diff(string archive1, string archive2) [dom=
     @return a hash with \c success (bool), \c entry_count, \c original_size, and
         \c new_size fields
 
-    @throw ZIP-ERROR error processing the archive
+    @throw ZIP-ERROR error processing the archive; it stays as it is then
+    @throw ZIP-PASSWORD-ERROR an entry is encrypted, and there is no password, the password is wrong, or the data is
+        damaged; the archive stays as it is then
 
     @par Example:
     @code{.py}
@@ -803,6 +814,7 @@ nothing ZipFile::setComment(string comment) [flags=NAMED_ARGS] {
     @return a @ref ZipInputStream object for reading the entry data
 
     @throw ZIP-ERROR if the archive is not open for reading or the entry is not found
+    @throw ZIP-PASSWORD-ERROR the entry is encrypted, and there is no password or it is wrong
 
     @par Example:
     @code{.py}

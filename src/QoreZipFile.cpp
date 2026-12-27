@@ -134,6 +134,37 @@ QoreZipFile::QoreZipFile(ExceptionSink* xsink)
     }
 }
 
+//! Writes an entry of any size
+static int32_t zip_write_data(void* writer, const BinaryNode* data, mz_zip_file* file_info) {
+    // mz_zip_writer_add_buffer takes a signed 32-bit total length. Keep the
+    // entry size intact and let minizip request a chunk at a time instead.
+    struct Cursor {
+        const char* ptr;
+        size_t remaining;
+    } cursor{static_cast<const char*>(data->getPtr()), data->size()};
+    auto read_chunk = [](void* stream, void* dest, int32_t size) -> int32_t {
+        auto& src = *static_cast<Cursor*>(stream);
+        size_t n = std::min<size_t>(src.remaining, size);
+        if (n) {
+            memcpy(dest, src.ptr, n);
+            src.ptr += n;
+            src.remaining -= n;
+        }
+        return static_cast<int32_t>(n);
+    };
+    return mz_zip_writer_add_info(writer, &cursor, read_chunk, file_info);
+}
+
+//! Closes and deletes a writer
+/** @return a minizip error code: the archive is not complete if it is not MZ_OK
+*/
+static int32_t zip_close_writer(void*& writer) {
+    int32_t err = mz_zip_writer_close(writer);
+    mz_zip_writer_delete(&writer);
+    writer = nullptr;
+    return err;
+}
+
 QoreZipFile::~QoreZipFile() {
     ExceptionSink xsink;
     close(&xsink);
@@ -217,10 +248,9 @@ void QoreZipFile::close(ExceptionSink* xsink) {
         reader = nullptr;
     }
 
+    int32_t err = MZ_OK;
     if (writer) {
-        mz_zip_writer_close(writer);
-        mz_zip_writer_delete(&writer);
-        writer = nullptr;
+        err = zip_close_writer(writer);
     }
 
     if (mem_stream) {
@@ -231,6 +261,10 @@ void QoreZipFile::close(ExceptionSink* xsink) {
 
     source_data = nullptr;
     closed = true;
+
+    if (err != MZ_OK) {
+        xsink->raiseException("ZIP-ERROR", "failed to write the end of the archive: error %d", err);
+    }
 }
 
 BinaryNode* QoreZipFile::toData(ExceptionSink* xsink) {
@@ -254,9 +288,16 @@ BinaryNode* QoreZipFile::toData(ExceptionSink* xsink) {
 
     if (writer) {
         // Close the writer first to finalize the archive
-        mz_zip_writer_close(writer);
-        mz_zip_writer_delete(&writer);
-        writer = nullptr;
+        int32_t err = zip_close_writer(writer);
+        if (err != MZ_OK) {
+            // the archive is not complete, so nothing can be returned later either
+            mz_stream_close(mem_stream);
+            mz_stream_mem_delete(&mem_stream);
+            mem_stream = nullptr;
+            closed = true;
+            xsink->raiseException("ZIP-ERROR", "failed to write the end of the archive: error %d", err);
+            return nullptr;
+        }
     }
 
     // Get the buffer from the memory stream
@@ -369,7 +410,7 @@ bool QoreZipFile::isSymlinkEntry() {
     return mz_zip_entry_is_symlink(zip_handle) == MZ_OK;
 }
 
-std::string QoreZipFile::getSymlinkTarget(ExceptionSink* xsink) {
+std::string QoreZipFile::getSymlinkTarget(bool has_password, ExceptionSink* xsink) {
     // First check the linkname from the extra field
     mz_zip_file* file_info = nullptr;
     int32_t err = mz_zip_reader_entry_get_info(reader, &file_info);
@@ -392,33 +433,8 @@ std::string QoreZipFile::getSymlinkTarget(ExceptionSink* xsink) {
         return std::string();
     }
 
-    std::string name = file_info->filename;
-    bool encrypted = file_info->flag & MZ_ZIP_FLAG_ENCRYPTED;
-    err = mz_zip_reader_entry_open(reader);
-    if (err != MZ_OK) {
-        raiseMzError(xsink, err, "read target of symlink", name.c_str(), nullptr, encrypted);
-        return std::string();
-    }
-
-    std::string target((size_t)file_info->uncompressed_size, '\0');
-    size_t size = 0;
-    int32_t bytes_read = 0;
-    while (size < target.size()
-            && (bytes_read = mz_zip_reader_entry_read(reader, &target[size], (int32_t)(target.size() - size))) > 0) {
-        size += bytes_read;
-    }
-    // the checksum is compared here
-    err = mz_zip_reader_entry_close(reader);
-    if (bytes_read < 0) {
-        err = bytes_read;
-    }
-    if (err != MZ_OK) {
-        raiseMzError(xsink, err, "read target of symlink", name.c_str(), nullptr, encrypted);
-        return std::string();
-    }
-
-    target.resize(size);
-    return target;
+    SimpleRefHolder<BinaryNode> data(readContent(reader, has_password, "read target of symlink", xsink));
+    return data ? std::string(static_cast<const char*>(data->getPtr()), data->size()) : std::string();
 }
 
 QoreHashNode* QoreZipFile::createEntryInfo(mz_zip_file* file_info, ExceptionSink* xsink) {
@@ -560,6 +576,103 @@ bool QoreZipFile::hasEntry(const char* name, ExceptionSink* xsink) {
     return err == MZ_OK;
 }
 
+int32_t ZipEntryReader::open() {
+    mz_zip_file* info = nullptr;
+    int32_t err = mz_zip_reader_entry_get_info(reader, &info);
+    if (err != MZ_OK) {
+        return err;
+    }
+    if ((info->flag & MZ_ZIP_FLAG_ENCRYPTED) && !has_password) {
+        return MZ_PASSWORD_ERROR;
+    }
+    size = info->uncompressed_size;
+    crc = info->crc;
+    // the checksum of encrypted AE-2 entries is 0; they have an authentication code
+    has_crc = !(info->flag & MZ_ZIP_FLAG_ENCRYPTED) || info->aes_version < 2;
+    err = mz_zip_reader_entry_open(reader);
+    is_open = err == MZ_OK;
+    return err;
+}
+
+int32_t ZipEntryReader::read(void* buf, int32_t len) {
+    if (!is_open) {
+        return ended ? 0 : MZ_PARAM_ERROR;
+    }
+    int32_t rc = mz_zip_reader_entry_read(reader, buf, len);
+    if (rc > 0) {
+        count += rc;
+        sum = mz_crypt_crc32_update(sum, static_cast<const uint8_t*>(buf), rc);
+        if (count <= size) {
+            return rc;
+        }
+        // longer than the archive says
+        rc = MZ_CRC_ERROR;
+    }
+    int32_t err = MZ_OK;
+    if (!rc) {
+        // the authentication code of AES entries
+        void* zip_handle = nullptr;
+        err = mz_zip_reader_get_zip_handle(reader, &zip_handle);
+        if (err == MZ_OK) {
+            err = mz_zip_entry_read_auth(zip_handle);
+        }
+    }
+    int32_t close_err = close();
+    if (rc < 0) {
+        return rc;
+    }
+    if (err == MZ_OK) {
+        err = close_err;
+    }
+    if (err == MZ_OK && (count != size || (has_crc && sum != crc))) {
+        err = MZ_CRC_ERROR;
+    }
+    ended = err == MZ_OK;
+    return err;
+}
+
+int32_t ZipEntryReader::close() {
+    if (!is_open) {
+        return MZ_OK;
+    }
+    is_open = false;
+    return mz_zip_reader_entry_close(reader);
+}
+
+BinaryNode* QoreZipFile::readContent(void* reader, bool has_password, const char* what, ExceptionSink* xsink) {
+    mz_zip_file* file_info = nullptr;
+    int32_t err = mz_zip_reader_entry_get_info(reader, &file_info);
+    if (err != MZ_OK) {
+        raiseMzError(xsink, err, what, nullptr, nullptr, false);
+        return nullptr;
+    }
+    std::string name = file_info->filename;
+    bool encrypted = file_info->flag & MZ_ZIP_FLAG_ENCRYPTED;
+    int64 size = file_info->uncompressed_size;
+
+    ZipEntryReader entry(reader, has_password);
+    err = entry.open();
+    if (err != MZ_OK) {
+        raiseMzError(xsink, err, what, name.c_str(), nullptr, encrypted);
+        return nullptr;
+    }
+    SimpleRefHolder<BinaryNode> data(new BinaryNode);
+    // memory is taken for what is there, not for what the archive says
+    std::vector<char> buf((size_t)std::min<int64>(std::max<int64>(size, 1), 1024 * 1024));
+    int32_t rc;
+    while ((rc = entry.read(buf.data(), (int32_t)buf.size())) > 0) {
+        data->append(buf.data(), rc);
+        if (qore_check_cancel(xsink, "reading ZIP archive entry")) {
+            return nullptr;
+        }
+    }
+    if (rc < 0) {
+        raiseMzError(xsink, rc, what, name.c_str(), nullptr, encrypted);
+        return nullptr;
+    }
+    return data.release();
+}
+
 BinaryNode* QoreZipFile::read(const char* name, ExceptionSink* xsink) {
     QoreAutoRWReadLocker lock(rwlock);
 
@@ -578,11 +691,6 @@ BinaryNode* QoreZipFile::read(const char* name, ExceptionSink* xsink) {
     if (err != MZ_OK) {
         xsink->raiseException("ZIP-ERROR", "failed to get entry info for '%s'", name);
         return nullptr;
-    }
-
-    // Handle empty files
-    if (file_info->uncompressed_size == 0) {
-        return new BinaryNode();
     }
 
     // Check allocation size limit
@@ -610,35 +718,7 @@ BinaryNode* QoreZipFile::read(const char* name, ExceptionSink* xsink) {
         mz_zip_reader_set_password(reader, password.c_str());
     }
 
-    err = mz_zip_reader_entry_open(reader);
-    if (err != MZ_OK) {
-        // Provide more specific error for wrong password
-        if (file_info->flag & MZ_ZIP_FLAG_ENCRYPTED) {
-            xsink->raiseException("ZIP-ERROR", "failed to open encrypted entry '%s' for reading: error %d (wrong password?)", name, err);
-        } else {
-            xsink->raiseException("ZIP-ERROR", "failed to open entry '%s' for reading: error %d", name, err);
-        }
-        return nullptr;
-    }
-
-    // Allocate buffer
-    void* buf = malloc(file_info->uncompressed_size);
-    if (!buf) {
-        mz_zip_reader_entry_close(reader);
-        xsink->raiseException("ZIP-ERROR", "failed to allocate memory for entry '%s'", name);
-        return nullptr;
-    }
-
-    int32_t bytes_read = mz_zip_reader_entry_read(reader, buf, file_info->uncompressed_size);
-    mz_zip_reader_entry_close(reader);
-
-    if (bytes_read < 0) {
-        free(buf);
-        xsink->raiseException("ZIP-ERROR", "failed to read entry '%s': error %d", name, bytes_read);
-        return nullptr;
-    }
-
-    return new BinaryNode(buf, bytes_read);
+    return readContent(reader, !password.empty(), "read", xsink);
 }
 
 QoreStringNode* QoreZipFile::readText(const char* name, const char* encoding, ExceptionSink* xsink) {
@@ -771,10 +851,9 @@ void QoreZipFile::raiseMzError(ExceptionSink* xsink, int32_t err, const char* co
     // MZ_BUF_ERROR.
     const char* err_class = "ZIP-ERROR";
     const char* reason = nullptr;
-    if (err == MZ_PASSWORD_ERROR
-            || (entry_encrypted && (err == MZ_CRC_ERROR || err == MZ_DATA_ERROR || err == MZ_BUF_ERROR))) {
+    if (isPasswordError(err, entry_encrypted)) {
         err_class = "ZIP-PASSWORD-ERROR";
-        reason = "wrong password or damaged data";
+        reason = "no password, wrong password, or damaged data";
     }
 
     if (entry_name && destPath) {
@@ -902,23 +981,7 @@ void QoreZipFile::addUnlocked(const char* name, const BinaryNode* data, const Qo
     mz_zip_writer_set_compress_method(writer, compression_method);
     mz_zip_writer_set_compress_level(writer, compression_level);
 
-    // mz_zip_writer_add_buffer takes a signed 32-bit total length. Keep the
-    // entry size intact and let minizip request a chunk at a time instead.
-    struct Cursor {
-        const char* ptr;
-        size_t remaining;
-    } cursor{static_cast<const char*>(data->getPtr()), data->size()};
-    auto read_chunk = [](void* stream, void* dest, int32_t size) -> int32_t {
-        auto& src = *static_cast<Cursor*>(stream);
-        size_t n = std::min<size_t>(src.remaining, size);
-        if (n) {
-            memcpy(dest, src.ptr, n);
-            src.ptr += n;
-            src.remaining -= n;
-        }
-        return static_cast<int32_t>(n);
-    };
-    int32_t err = mz_zip_writer_add_info(writer, &cursor, read_chunk, &file_info);
+    int32_t err = zip_write_data(writer, data, &file_info);
     if (err != MZ_OK) {
         xsink->raiseException("ZIP-ERROR", "failed to add entry '%s': error %d", name, err);
     }
@@ -1021,6 +1084,73 @@ void QoreZipFile::addDirectory(const char* name, ExceptionSink* xsink) {
 struct ZipDiffEntryRef {
     size_t index;
     int64 crc32;
+};
+
+//! The new file that takes the place of an archive when it is complete, and is removed otherwise
+class ZipNewArchive {
+public:
+    DLLLOCAL explicit ZipNewArchive(const char* target) : target(target), path(std::string(target) + ".XXXXXX") {
+    }
+
+    ZipNewArchive(const ZipNewArchive&) = delete;
+    ZipNewArchive& operator=(const ZipNewArchive&) = delete;
+
+    DLLLOCAL ~ZipNewArchive() {
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (created) {
+            unlink(path.c_str());
+        }
+    }
+
+    DLLLOCAL const char* getPath() const {
+        return path.c_str();
+    }
+
+    //! Makes a file that was not there, next to the archive; only its owner can use it until it is complete
+    DLLLOCAL int create(QoreSandboxManagerHelper& smh, ExceptionSink* xsink) {
+        if (smh && !smh->checkFilesystemAccess(path.c_str(), QSEC_WRITE | QSEC_CREATE | QSEC_DELETE, xsink)) {
+            return -1;
+        }
+        struct stat st;
+        if (stat(target, &st)) {
+            xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to open archive '%s'", target);
+            return -1;
+        }
+        mode = st.st_mode & 07777;
+        fd = mkostemp(&path[0], O_CLOEXEC);
+        if (fd < 0) {
+            xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to make a new file for archive '%s'", target);
+            return -1;
+        }
+        created = true;
+        return 0;
+    }
+
+    //! Puts the file in the place of the archive, with its permissions
+    DLLLOCAL int commit(ExceptionSink* xsink) {
+        if (fchmod(fd, mode)) {
+            xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to set the permissions of the new file for archive "
+                "'%s'", target);
+            return -1;
+        }
+        if (rename(path.c_str(), target)) {
+            xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to replace archive '%s'", target);
+            return -1;
+        }
+        created = false;
+        return 0;
+    }
+
+private:
+    const char* target;
+    std::string path;
+    //! the permissions of the archive
+    mode_t mode = 0;
+    //! the new file; it stays open for its permissions
+    int fd = -1;
+    bool created = false;
 };
 
 //! A file descriptor that is closed with the object
@@ -1213,7 +1343,7 @@ int QoreZipFile::planEntries(ZipExtractPlan& plan, const std::unordered_set<std:
         }
 
         if (item.type == ZipExtractType::Link) {
-            item.target = getSymlinkTarget(xsink);
+            item.target = getSymlinkTarget(!plan.password.empty(), xsink);
             if (*xsink) {
                 return -1;
             }
@@ -1706,37 +1836,23 @@ int QoreZipFile::writeItem(const ZipExtractPlan& plan, const ZipExtractItem& ite
         }
     });
 
-    err = mz_zip_reader_entry_open(reader);
+    ZipEntryReader entry(reader, !plan.password.empty());
+    err = entry.open();
     if (err == MZ_OK) {
         std::vector<char> buf(65536);
-        int32_t size;
-        while ((size = mz_zip_reader_entry_read(reader, buf.data(), (int32_t)buf.size())) > 0) {
+        while ((err = entry.read(buf.data(), (int32_t)buf.size())) > 0) {
             if (qore_check_cancel(xsink, "extracting ZIP archive entry")) {
-                break;
+                return -1;
             }
-            for (int32_t pos = 0; pos < size;) {
-                ssize_t rc = write(fd.get(), buf.data() + pos, size - pos);
-                if (rc < 0) {
-                    if (errno == EINTR) {
-                        continue;
-                    }
-                    sys_error(errno);
-                    break;
+            for (int32_t pos = 0; pos < err;) {
+                ssize_t rc = write(fd.get(), buf.data() + pos, err - pos);
+                if (rc >= 0) {
+                    pos += rc;
+                } else if (errno != EINTR) {
+                    return sys_error(errno);
                 }
-                pos += rc;
-            }
-            if (*xsink) {
-                break;
             }
         }
-        // the checksum is compared here
-        err = mz_zip_reader_entry_close(reader);
-        if (size < 0) {
-            err = size;
-        }
-    }
-    if (*xsink) {
-        return -1;
     }
     if (err != MZ_OK) {
         raiseMzError(xsink, err, "extract", item.name.c_str(), item.out_path.c_str(), item.encrypted);
@@ -1929,48 +2045,21 @@ QoreListNode* QoreZipFile::verify(const QoreHashNode* opts, ExceptionSink* xsink
         ReferenceHolder<QoreHashNode> result(new QoreHashNode(hashdeclZipVerifyResult, xsink), xsink);
         result->setKeyValue("name", new QoreStringNode(file_info->filename), xsink);
 
-        // Open and read the entry to trigger CRC verification
-        int32_t open_err = mz_zip_reader_entry_open(reader);
-        if (open_err != MZ_OK) {
-            result->setKeyValue("valid", false, xsink);
-            QoreStringNode* err_str = new QoreStringNode();
-            err_str->sprintf("failed to open entry: error %d", open_err);
-            result->setKeyValue("error", err_str, xsink);
-            results->push(result.release(), xsink);
-            err = mz_zip_reader_goto_next_entry(reader);
-            continue;
-        }
-
-        // Read all data (discarding it) to trigger CRC check
-        bool entry_valid = true;
-        QoreStringNode* error_msg = nullptr;
-        while (true) {
-            int32_t bytes_read = mz_zip_reader_entry_read(reader, buf, sizeof(buf));
-            if (bytes_read == 0) {
-                break;  // EOF
-            }
-            if (bytes_read < 0) {
-                entry_valid = false;
-                error_msg = new QoreStringNode();
-                error_msg->sprintf("read error: %d", bytes_read);
-                break;
+        ZipEntryReader entry(reader, !verify_pwd.empty());
+        int32_t entry_err = entry.open();
+        const char* action = "open";
+        if (entry_err == MZ_OK) {
+            action = "read";
+            while ((entry_err = entry.read(buf, sizeof(buf))) > 0) {
+                if (qore_check_cancel(xsink, "verifying ZIP archive entry")) {
+                    return nullptr;
+                }
             }
         }
-
-        int32_t close_err = mz_zip_reader_entry_close(reader);
-        if (close_err != MZ_OK && entry_valid) {
-            entry_valid = false;
-            if (close_err == MZ_CRC_ERROR) {
-                error_msg = new QoreStringNode("CRC mismatch");
-            } else {
-                error_msg = new QoreStringNode();
-                error_msg->sprintf("close error: %d", close_err);
-            }
-        }
-
-        result->setKeyValue("valid", entry_valid, xsink);
-        if (!entry_valid && error_msg) {
-            result->setKeyValue("error", error_msg, xsink);
+        result->setKeyValue("valid", entry_err == MZ_OK, xsink);
+        if (entry_err != MZ_OK) {
+            result->setKeyValue("error", entry_err == MZ_CRC_ERROR ? new QoreStringNode("CRC mismatch")
+                : new QoreStringNodeMaker("failed to %s entry: error %d", action, entry_err), xsink);
         }
 
         results->push(result.release(), xsink);
@@ -2191,6 +2280,7 @@ void QoreZipFile::extractEntry(const char* name, const char* destPath, Exception
     // the file itself is written as by the other methods
     ZipExtractPlan plan;
     plan.overwrite = true;
+    plan.password = password;
     ZipExtractItem item;
     item.pos = mz_zip_get_entry(zip_handle);
     item.name.assign(file_info->filename, file_info->filename_size);
@@ -2239,8 +2329,10 @@ QoreHashNode* QoreZipFile::replaceEntries(const char* archive_path, const QoreHa
         }
     }
 
-    // Create temp file path
-    std::string temp_path = std::string(archive_path) + ".tmp";
+    ZipNewArchive archive(archive_path);
+    if (archive.create(smh, xsink)) {
+        return nullptr;
+    }
 
     // Open source for reading
     void* src_reader = mz_zip_reader_create();
@@ -2265,12 +2357,12 @@ QoreHashNode* QoreZipFile::replaceEntries(const char* archive_path, const QoreHa
         return nullptr;
     }
 
-    err = mz_zip_writer_open_file(dst_writer, temp_path.c_str(), 0, 0);
+    err = mz_zip_writer_open_file(dst_writer, archive.getPath(), 0, 0);
     if (err != MZ_OK) {
         mz_zip_writer_delete(&dst_writer);
         mz_zip_reader_close(src_reader);
         mz_zip_reader_delete(&src_reader);
-        xsink->raiseException("ZIP-ERROR", "failed to create temp archive '%s': error %d", temp_path.c_str(), err);
+        xsink->raiseException("ZIP-ERROR", "failed to create temp archive '%s': error %d", archive.getPath(), err);
         return nullptr;
     }
 
@@ -2320,8 +2412,7 @@ QoreHashNode* QoreZipFile::replaceEntries(const char* archive_path, const QoreHa
 
                 mz_zip_writer_set_compress_method(dst_writer, file_info->compression_method);
 
-                int32_t add_err = mz_zip_writer_add_buffer(dst_writer, (void*)rep_data->getPtr(),
-                                                            (int32_t)rep_data->size(), &new_info);
+                int32_t add_err = zip_write_data(dst_writer, rep_data, &new_info);
                 if (add_err != MZ_OK) {
                     xsink->raiseException("ZIP-ERROR", "failed to write replacement for '%s': error %d",
                                           entry_name.c_str(), add_err);
@@ -2348,27 +2439,27 @@ QoreHashNode* QoreZipFile::replaceEntries(const char* archive_path, const QoreHa
     }
 
     // Close both
-    mz_zip_writer_close(dst_writer);
-    mz_zip_writer_delete(&dst_writer);
+    int32_t close_err = zip_close_writer(dst_writer);
     mz_zip_reader_close(src_reader);
     mz_zip_reader_delete(&src_reader);
 
     if (*xsink) {
-        // Clean up temp file on error
-        unlink(temp_path.c_str());
         return nullptr;
     }
 
     if (err != MZ_END_OF_LIST && err != MZ_OK) {
-        unlink(temp_path.c_str());
         xsink->raiseException("ZIP-ERROR", "error iterating archive entries: %d", err);
         return nullptr;
     }
 
+    // the original stays if the new archive is not complete
+    if (close_err != MZ_OK) {
+        xsink->raiseException("ZIP-ERROR", "failed to write the end of the archive: error %d", close_err);
+        return nullptr;
+    }
+
     // Replace original with temp
-    if (rename(temp_path.c_str(), archive_path) != 0) {
-        unlink(temp_path.c_str());
-        xsink->raiseException("ZIP-ERROR", "failed to rename temp file to '%s': %s", archive_path, strerror(errno));
+    if (archive.commit(xsink)) {
         return nullptr;
     }
 
@@ -2500,7 +2591,10 @@ QoreHashNode* QoreZipFile::recompress(const char* archive_path, int16_t compress
         return nullptr;
     }
 
-    std::string temp_path = std::string(archive_path) + ".tmp";
+    ZipNewArchive archive(archive_path);
+    if (archive.create(smh, xsink)) {
+        return nullptr;
+    }
 
     // Open source
     void* src_reader = mz_zip_reader_create();
@@ -2535,7 +2629,7 @@ QoreHashNode* QoreZipFile::recompress(const char* archive_path, int16_t compress
     std::string pwd_str = (pwd && *pwd) ? pwd : std::string();
     applyEncryption(dst_writer, pwd_str, encryption_method, nullptr);
 
-    err = mz_zip_writer_open_file(dst_writer, temp_path.c_str(), 0, 0);
+    err = mz_zip_writer_open_file(dst_writer, archive.getPath(), 0, 0);
     if (err != MZ_OK) {
         mz_zip_writer_delete(&dst_writer);
         mz_zip_reader_close(src_reader);
@@ -2575,31 +2669,7 @@ QoreHashNode* QoreZipFile::recompress(const char* archive_path, int16_t compress
                 break;
             }
         } else {
-            // Read entry data
-            int32_t open_err = mz_zip_reader_entry_open(src_reader);
-            if (open_err != MZ_OK) {
-                xsink->raiseException("ZIP-ERROR", "failed to open entry '%s': error %d",
-                                      file_info->filename, open_err);
-                break;
-            }
-
-            // Read all data into buffer
-            SimpleRefHolder<BinaryNode> data(new BinaryNode());
-            char buf[65536];
-            while (true) {
-                int32_t bytes_read = mz_zip_reader_entry_read(src_reader, buf, sizeof(buf));
-                if (bytes_read == 0) {
-                    break;
-                }
-                if (bytes_read < 0) {
-                    xsink->raiseException("ZIP-ERROR", "failed to read entry '%s': error %d",
-                                          file_info->filename, bytes_read);
-                    break;
-                }
-                data->append(buf, bytes_read);
-            }
-            mz_zip_reader_entry_close(src_reader);
-
+            SimpleRefHolder<BinaryNode> data(readContent(src_reader, !pwd_str.empty(), "read", xsink));
             if (*xsink) {
                 break;
             }
@@ -2624,8 +2694,7 @@ QoreHashNode* QoreZipFile::recompress(const char* archive_path, int16_t compress
             // set correctly on new_info (minizip-ng's writer uses them when aes=1 on the writer).
             applyEncryption(dst_writer, pwd_str, encryption_method, &new_info);
 
-            int32_t add_err = mz_zip_writer_add_buffer(dst_writer, (void*)data->getPtr(),
-                                                        (int32_t)data->size(), &new_info);
+            int32_t add_err = zip_write_data(dst_writer, *data, &new_info);
             if (add_err != MZ_OK) {
                 xsink->raiseException("ZIP-ERROR", "failed to write entry '%s': error %d",
                                       file_info->filename, add_err);
@@ -2637,32 +2706,33 @@ QoreHashNode* QoreZipFile::recompress(const char* archive_path, int16_t compress
         err = mz_zip_reader_goto_next_entry(src_reader);
     }
 
-    mz_zip_writer_close(dst_writer);
-    mz_zip_writer_delete(&dst_writer);
+    int32_t close_err = zip_close_writer(dst_writer);
     mz_zip_reader_close(src_reader);
     mz_zip_reader_delete(&src_reader);
 
     if (*xsink) {
-        unlink(temp_path.c_str());
         return nullptr;
     }
 
     if (err != MZ_END_OF_LIST && err != MZ_OK) {
-        unlink(temp_path.c_str());
         xsink->raiseException("ZIP-ERROR", "error iterating archive entries: %d", err);
+        return nullptr;
+    }
+
+    // the original stays if the new archive is not complete
+    if (close_err != MZ_OK) {
+        xsink->raiseException("ZIP-ERROR", "failed to write the end of the archive: error %d", close_err);
         return nullptr;
     }
 
     // Get new archive size before rename
     struct stat st;
     int64 new_size = 0;
-    if (stat(temp_path.c_str(), &st) == 0) {
+    if (stat(archive.getPath(), &st) == 0) {
         new_size = st.st_size;
     }
 
-    if (rename(temp_path.c_str(), archive_path) != 0) {
-        unlink(temp_path.c_str());
-        xsink->raiseException("ZIP-ERROR", "failed to rename temp file: %s", strerror(errno));
+    if (archive.commit(xsink)) {
         return nullptr;
     }
 
@@ -2770,7 +2840,7 @@ QoreObject* QoreZipFile::openInputStream(const char* name, ExceptionSink* xsink)
     ++active_streams;
 
     // Create the stream - it will open the entry
-    ReferenceHolder<ZipInputStream> stream(new ZipInputStream(this, reader, name, xsink), xsink);
+    ReferenceHolder<ZipInputStream> stream(new ZipInputStream(this, reader, !password.empty(), name, xsink), xsink);
     if (*xsink) {
         --active_streams;
         return nullptr;

@@ -63,6 +63,7 @@ public class ZipDataProviderTest inherits QUnit::Test {
         addTestCase("Extract file action tests", \extractFileActionTest());
         addTestCase("Compress data action tests", \compressDataActionTest());
         addTestCase("Decompress data action tests", \decompressDataActionTest());
+        addTestCase("Damaged content", \damagedContentTest());
         addTestCase("Location input tests", \locationInputTest());
         addTestCase("Filter extract tests", \filterExtractTest());
         addTestCase("Filter list tests", \filterListTest());
@@ -844,6 +845,29 @@ public class ZipDataProviderTest inherits QUnit::Test {
     }
 
     # ==================== Decompress Data Action Tests ====================
+
+    #! the actions that give out content refuse an entry whose checksum is wrong
+    damagedContentTest() {
+        ZipFile zip();
+        zip.addText("a.txt", "the content", NOTHING, <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        binary good = zip.toData();
+        string bad_hex = replace(good.toHex(), binary("the content").toHex(), binary("the c0ntent").toHex());
+        binary bad = parse_hex_string(bad_hex);
+        assertNeq(good, bad);
+
+        AbstractDataProvider root = new ZipDataProvider();
+        hash<string, hash<auto>> actions = {
+            "data/decompress": {},
+            "file/extract": {"entry_name": "a.txt"},
+        };
+        foreach hash<auto> action in (actions.pairIterator()) {
+            AbstractDataProvider prov = root;
+            map prov = prov.getChildProviderEx($1), action.key.split("/");
+            string field = prov.getRequestType().getFields().hasKey("archive_data") ? "archive_data" : "data";
+            assertTrue(prov.doRequest(action.value + {field: good}).val(), action.key);
+            assertThrows("ZIP-ERROR", \prov.doRequest(), action.value + {field: bad}, action.key);
+        }
+    }
 
     decompressDataActionTest() {
         # Create test archive data

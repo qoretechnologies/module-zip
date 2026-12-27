@@ -56,6 +56,55 @@ enum ZipMode {
     ZIP_MODE_MEMORY = 3
 };
 
+//! Reads the content of the current entry of a reader and checks it at its end
+/** Every method that gives out or copies content uses this class. An entry whose end was not reached is not checked.
+*/
+class ZipEntryReader {
+public:
+    /** @param reader the minizip reader
+        @param has_password if the reader has a password: without one an encrypted entry is not opened, as minizip gives
+        out its encrypted data as the content then
+    */
+    DLLLOCAL ZipEntryReader(void* reader, bool has_password) : reader(reader), has_password(has_password) {
+    }
+
+    ZipEntryReader(const ZipEntryReader&) = delete;
+    ZipEntryReader& operator=(const ZipEntryReader&) = delete;
+
+    DLLLOCAL ~ZipEntryReader() {
+        close();
+    }
+
+    //! Opens the entry; returns a minizip error code
+    DLLLOCAL int32_t open();
+
+    //! Reads the next bytes
+    /** @return the number of bytes, 0 at the end if the size and the checksum are right, or a minizip error code: @c
+        MZ_CRC_ERROR if they are not
+    */
+    DLLLOCAL int32_t read(void* buf, int32_t len);
+
+    //! Closes the entry; nothing is checked
+    DLLLOCAL int32_t close();
+
+    //! Returns true if all bytes that the entry should have were read; the content is not checked yet
+    DLLLOCAL bool complete() const {
+        return count >= size;
+    }
+
+private:
+    void* reader;
+    int64_t size = 0;
+    int64_t count = 0;
+    uint32_t crc = 0;
+    uint32_t sum = 0;
+    bool has_password;
+    bool has_crc = false;
+    bool is_open = false;
+    bool ended = false;
+
+};
+
 //! QoreZipFile - private data class for ZipFile Qore class
 /** This class is thread-safe. All public methods acquire appropriate locks.
     However, stream objects (ZipInputStream, ZipOutputStream) are not thread-safe
@@ -64,6 +113,12 @@ enum ZipMode {
 class QoreZipFile : public AbstractPrivateData {
     friend struct ZipLinkWay;
 public:
+    //! Returns true if an error of an entry can come from a wrong password
+    DLLLOCAL static bool isPasswordError(int32_t err, bool encrypted) {
+        return err == MZ_PASSWORD_ERROR
+            || (encrypted && (err == MZ_CRC_ERROR || err == MZ_DATA_ERROR || err == MZ_BUF_ERROR));
+    }
+
     //! Constructor for file-based archive
     DLLLOCAL QoreZipFile(const char* path, ZipMode mode, ExceptionSink* xsink, bool recover = false);
 
@@ -269,7 +324,7 @@ private:
     DLLLOCAL bool isSymlinkEntry();
 
     //! Get the symlink target for the current entry (from linkname or entry data)
-    DLLLOCAL std::string getSymlinkTarget(ExceptionSink* xsink);
+    DLLLOCAL std::string getSymlinkTarget(bool has_password, ExceptionSink* xsink);
 
     //! Add binary data as entry (must be called with write lock held)
     DLLLOCAL void addUnlocked(const char* name, const BinaryNode* data, const QoreHashNode* opts, ExceptionSink* xsink);
@@ -304,6 +359,11 @@ private:
     //! Returns the real directory, below the destination, of a directory of an entry
     DLLLOCAL int planDirectory(ZipExtractPlan& plan, const std::string& name, const std::vector<std::string>& comps,
                                size_t count, std::string& real, ExceptionSink* xsink);
+
+    //! Returns the checked content of the current entry of a reader
+    /** @param what what is done, for messages
+    */
+    DLLLOCAL static BinaryNode* readContent(void* reader, bool has_password, const char* what, ExceptionSink* xsink);
 
     //! Checks that the target of a link is below the destination
     DLLLOCAL int checkLinkTarget(const ZipExtractPlan& plan, const ZipExtractItem& item, ExceptionSink* xsink);

@@ -36,6 +36,7 @@
 #include <mz_strm_mem.h>
 #include <mz_strm_os.h>
 #include <mz_zip_rw.h>
+#include <mz_crypt.h>
 
 // Forward declarations
 class QoreZipFile;
