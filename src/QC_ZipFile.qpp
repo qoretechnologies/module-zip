@@ -108,6 +108,8 @@ hashdecl Qore::Zip::ZipEntryInfo {
     date modified;
 
     //! The CRC-32 checksum of the uncompressed data
+    /** AES entries of version 2, the version that this module writes, have an authentication code instead, and 0 here
+    */
     int crc32;
 
     //! The compression method used (one of @ref zip_compression_methods)

@@ -26,6 +26,8 @@
     - a @ref Qore::Zip::ZipInputStream keeps its archive open if the @ref Qore::Zip::ZipFile object is destroyed first
     - @ref Qore::Zip::ZipFile::recompress() uses a compression level of 0 and
       @ref Qore::Zip::ZIP_EM_NONE as given; before, they were taken as the default
+    - entries encrypted with AES are written in version 2 of the format, and \c crc32 in
+      @ref Qore::Zip::ZipEntryInfo is 0 for them; entries of version 1 are read as before
 
     @section zip_1_1 zip Module Version 1.1
     - @ref Qore::Zip::ZipOutputStream buffers an entry until explicit close() and discards it on destruction

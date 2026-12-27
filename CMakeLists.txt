@@ -87,8 +87,9 @@ file(COPY "${QORE_MINIZIP_SOURCE_DIR}/" DESTINATION "${MINIZIP_SRC_DIR}"
 # minizip-aes-auth.patch: the authentication code of an AES entry is compared at its end.
 # minizip-writer-close.patch: an error of the last write of an archive is returned (upstream has the part for
 # mz_strm_buf.c after 4.2.2).
+# minizip-aes-version.patch: AES entries are written in version 2, and encrypted entries without the hash field.
 foreach(QORE_MINIZIP_PATCH openssl-3.2-fix.patch minizip-memory-bounds.patch minizip-zstd-discovery.patch
-        minizip-aes-auth.patch minizip-writer-close.patch)
+        minizip-aes-auth.patch minizip-writer-close.patch minizip-aes-version.patch)
     find_program(QORE_PATCH_EXECUTABLE patch REQUIRED)
     # A failed forward dry-run can mean either already applied or incompatible.
     # Verify the reverse patch before accepting an already patched source copy.

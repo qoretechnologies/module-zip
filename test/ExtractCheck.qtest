@@ -63,7 +63,10 @@ public class ExtractCheckTest inherits QUnit::Test {
         addTestCase("damaged content", \damagedTest());
         addTestCase("damaged encrypted content", \damagedEncryptedTest());
         addTestCase("encrypted content without a password", \noPasswordTest());
+        addTestCase("what is written with encrypted content", \encryptedFieldsTest());
         addTestCase("recompress() without compression or encryption", \recompressTest());
+        addTestCase("AES entries of version 1", \version1Test());
+        addTestCase("encrypted archives of other programs", \otherProgramsTest());
         addTestCase("an archive that cannot be written to its end", \limitedTest());
         addTestCase("the new file of a changed archive", \newFileTest());
         addTestCase("empty content in a new archive", \emptyContentTest());
@@ -1012,7 +1015,6 @@ public class ExtractCheckTest inherits QUnit::Test {
         hash<string, int> methods = {
             "old encryption": ZIP_EM_TRAD_PKWARE,
             "AES-256": ZIP_EM_AES_256,
-            "AES-256, no checksum": ZIP_EM_AES_256,
         };
         foreach hash<auto> method in (methods.pairIterator()) {
             foreach string text in ("the content of the file", "") {
@@ -1023,12 +1025,6 @@ public class ExtractCheckTest inherits QUnit::Test {
                     "encryption_method": method.value,
                 });
                 binary data = zip.toData();
-                if (method.key =~ /no checksum/) {
-                    # as other programs write them: version 2 of the AES entries has the authentication code only
-                    data = patch(data, <0199070001004145>, <0199070002004145>);
-                    # and there is no field with a hash of the content; the new ID is not known
-                    data = patch(data, <511a240017002000>, <511b240017002000>);
-                }
                 # the size of the content becomes the one of the encrypted data: only the password is missing then
                 int cd = lsb(data, data.size() - 6, 4);
                 binary fits = data.substr(0, cd + 24) + data.substr(cd + 20, 4) + data.substr(cd + 28);
@@ -1042,6 +1038,101 @@ public class ExtractCheckTest inherits QUnit::Test {
                     }
                     assertThrows("ZIP-PASSWORD-ERROR", \(new ZipFile(archive)).verify(), NOTHING, what + ": verify");
                 }
+            }
+        }
+    }
+
+    #! the extra fields of an entry by ID
+    private static hash<string, binary> extraFields(binary data, int pos, int size) {
+        hash<string, binary> rv();
+        for (int end = pos + size; pos < end; pos += 4 + lsb(data, pos + 2, 2)) {
+            rv{sprintf("%04x", lsb(data, pos, 2))} = data.substr(pos + 4, lsb(data, pos + 2, 2));
+        }
+        return rv;
+    }
+
+    #! what an archive with one entry and no comment has next to the content, from its raw bytes
+    private hash<auto> rawFields(binary data) {
+        int cd = lsb(data, data.size() - 6, 4);
+        int extra = 30 + lsb(data, 26, 2);
+        int content = extra + lsb(data, 28, 2);
+        hash<string, binary> local = extraFields(data, extra, lsb(data, 28, 2));
+        hash<string, binary> central = extraFields(data, cd + 46 + lsb(data, cd + 28, 2), lsb(data, cd + 30, 2));
+        hash<auto> rv = {
+            "checksums": (lsb(data, 14, 4), lsb(data, cd + 16, 4)),
+            "fields": (keys local, keys central),
+            # the first two bytes of the AES field
+            "versions": map lsb($1."9901", 0, 2), (local, central), $1."9901",
+        };
+        # the data descriptor
+        if (lsb(data, 6, 2) & 8) {
+            int pos = content + lsb(data, cd + 20, 4);
+            assertEq(0x08074b50, lsb(data, pos, 4), "data descriptor");
+            rv.checksums += lsb(data, pos + 4, 4);
+        }
+        return rv;
+    }
+
+    encryptedFieldsTest() {
+        string text = "the content of the file";
+        string hash_text = make_hex_string(SHA256_bin(text));
+        int checksum = new ZipFile(archive((("a.txt", text),))).getEntry("a.txt").crc32;
+        string file = scene() + "/a.txt";
+        write_file(file, text);
+        hash<string, int> methods = {
+            "none": ZIP_EM_NONE,
+            "old encryption": ZIP_EM_TRAD_PKWARE,
+            "AES-128": ZIP_EM_AES_128,
+            "AES-192": ZIP_EM_AES_192,
+            "AES-256": ZIP_EM_AES_256,
+        };
+        foreach hash<auto> method in (methods.pairIterator()) {
+            bool aes = method.key =~ /AES/;
+            hash<ZipAddOptions> opts = <ZipAddOptions>{
+                "compression_method": ZIP_CM_STORE,
+                "password": "invented",
+                "encryption_method": method.value,
+            };
+            string changed = dirname(file) + "/changed.zip";
+            hash<string, code> ways = {
+                "addText": binary sub () {
+                    ZipFile zip();
+                    zip.addText("a.txt", text, NOTHING, opts);
+                    return zip.toData();
+                },
+                "addFile": binary sub () {
+                    ZipFile zip();
+                    zip.addFile("a.txt", file, opts);
+                    return zip.toData();
+                },
+                "recompress": binary sub () {
+                    {
+                        ZipFile zip(changed, "w");
+                        zip.addText("a.txt", text);
+                        zip.close();
+                    }
+                    ZipFile::recompress(changed, ZIP_CM_STORE, 6, "invented", method.value);
+                    return File::readBinaryFile(changed);
+                },
+            };
+            foreach hash<auto> way in (ways.pairIterator()) {
+                string what = method.key + ", " + way.key;
+                binary data = way.value();
+                hash<auto> raw = rawFields(data);
+                if (aes) {
+                    assertEq((2, 2), raw.versions, what + ": version");
+                    assertEq({"0": True}, map {$1.toString(): True}, raw.checksums, what + ": checksums");
+                } else {
+                    assertEq((), raw.versions, what + ": version");
+                    assertEq(checksum, raw.checksums[1], what + ": checksum");
+                }
+                # the field with a hash is written for content that everybody can read only
+                assertEq(method.key == "none", inlist("1a51", raw.fields[1]), what + ": field");
+                assertEq(method.key == "none", make_hex_string(data).find(hash_text) >= 0, what + ": hash");
+                ZipFile zip(data);
+                zip.setPassword("invented");
+                assertEq(text, zip.readText("a.txt"), what + ": content");
+                assertEq(raw.checksums[1], zip.getEntry("a.txt").crc32, what + ": getEntry()");
             }
         }
     }
@@ -1066,6 +1157,90 @@ public class ExtractCheckTest inherits QUnit::Test {
         assertEq(ZIP_CM_STORE, recompressed(NOTHING, 0).compression_method, "level 0");
         assertEq(ZIP_CM_DEFLATE, recompressed(NOTHING, 6).compression_method, "level 6");
         assertEq(ZIP_CM_DEFLATE, recompressed().compression_method, "the default level");
+    }
+
+    version1Test() {
+        # an archive of module version 1.1: it has the checksum and the field with a hash
+        binary data = parse_hex_string("504b0304330009006300d6789b5d00000000000000001700000005000b00612e74787401990700010041"
+            + "45030000a00aa410608107d0ce866c20fa9ba21120297b9679db0a868e02f522ce0168799d5d3c6af05b"
+            + "f6cdc2a13978d61e6e221350af504b0708d3a3faf63300000017000000504b01020000330009006300d6"
+            + "789b5dd3a3faf63300000017000000050033000000000000000000000000000000612e74787401990700"
+            + "01004145030000511a2400170020007b7f48e1c0e847133d8881d5743d253756bf44e490e2252556ad48"
+            + "16a0a77b67504b0506000000000100010066000000710000000000");
+        string text = "the content of the file";
+        int checksum = new ZipFile(archive((("a.txt", text),))).getEntry("a.txt").crc32;
+        hash<auto> raw = rawFields(data);
+        assertEq((1, 1), raw.versions);
+        assertEq(checksum, raw.checksums[1]);
+        assertTrue(inlist("1a51", raw.fields[1]));
+        contentGood("version 1", data, text, "invented");
+        foreach string what in ("checksum", "code", "last encrypted byte") {
+            contentRefused("version 1, " + what, damage(data, what), "ZIP-PASSWORD-ERROR", "invented");
+        }
+        assertThrows("ZIP-PASSWORD-ERROR", \(new ZipFile(data)).read(), "a.txt");
+
+        # an entry that is copied stays as it is
+        string path = scene() + "/a.zip";
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY);
+        f.write(data);
+        f.close();
+        {
+            ZipFile zip(path, "a");
+            zip.addText("b.txt", "old");
+            zip.close();
+        }
+        ZipFile::replaceEntries(path, {"b.txt": binary("new")});
+        ZipFile zip(path, "r");
+        zip.setPassword("invented");
+        assertEq((text, "new"), (zip.readText("a.txt"), zip.readText("b.txt")));
+        assertEq(checksum, zip.getEntry("a.txt").crc32);
+    }
+
+    #! runs a program in a directory; returns its output
+    private string run(string dir, string cmd) {
+        int rc;
+        string rv = backquote(sprintf("cd '%s' && %s 2>&1", dir, cmd), \rc);
+        assertEq(0, rc, cmd + ": " + rv);
+        return rv;
+    }
+
+    otherProgramsTest() {
+        int rc;
+        list<string> programs = map $1, ("7z", "bsdtar"),
+            (backquote("command -v " + $1 + " 2>/dev/null", \rc) && !rc);
+        if (!programs) {
+            testSkip("there is no other program for AES entries");
+        }
+        string text = strmul("the content of the file ", 1000);
+        string dir = scene();
+        foreach int method in (ZIP_EM_AES_128, ZIP_EM_AES_192, ZIP_EM_AES_256) {
+            string name = "ours" + method + ".zip";
+            ZipFile zip(dir + "/" + name, "w");
+            zip.addText("a.txt", text, NOTHING, <ZipAddOptions>{"password": "invented", "encryption_method": method});
+            zip.close();
+            if (inlist("7z", programs)) {
+                run(dir, "7z t -pinvented " + name);
+                assertEq(text, run(dir, "7z x -so -bd -pinvented " + name + " a.txt"), "7z reads " + name);
+            }
+            if (inlist("bsdtar", programs)) {
+                assertEq(text, run(dir, "bsdtar -xOf " + name + " --passphrase invented"), "bsdtar reads " + name);
+            }
+        }
+        write_file(dir + "/a.txt", text);
+        hash<string, string> writers;
+        if (inlist("7z", programs)) {
+            writers."7z" = "7z a -tzip -mem=AES256 -pinvented theirs-7z.zip a.txt";
+        }
+        if (inlist("bsdtar", programs)) {
+            writers.bsdtar = "bsdtar -cf theirs-bsdtar.zip --format zip --options zip:encryption=aes256 "
+                "--passphrase invented a.txt";
+        }
+        foreach hash<auto> writer in (writers.pairIterator()) {
+            run(dir, writer.value);
+            contentGood("written by " + writer.key, File::readBinaryFile(sprintf("%s/theirs-%s.zip", dir, writer.key)),
+                text, "invented");
+        }
     }
 
     #! runs code with an archive in a process that cannot write more than 8 KiB to a file; returns its error

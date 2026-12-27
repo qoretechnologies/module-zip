@@ -1,0 +1,40 @@
+--- a/mz.h
++++ b/mz.h
+@@ -112,7 +112,7 @@
+ #define MZ_PKCRYPT_HEADER_SIZE (12)
+ 
+ /* MZ_AES */
+-#define MZ_AES_VERSION        (1)
++#define MZ_AES_VERSION        (2)
+ #define MZ_AES_MODE_ECB       (0)
+ #define MZ_AES_MODE_CBC       (1)
+ #define MZ_AES_MODE_GCM       (2)
+--- a/mz_zip.c
++++ b/mz_zip.c
+@@ -2187,8 +2187,12 @@
+ 
+     mz_stream_close(zip->compress_stream);
+ 
+-    if (!zip->entry_raw)
++    if (!zip->entry_raw) {
+         crc32 = zip->entry_crc32;
++        /* AE-2: the authentication code takes the place of the crc32 */
++        if ((zip->file_info.flag & MZ_ZIP_FLAG_ENCRYPTED) && (zip->file_info.aes_version > 0x0001))
++            crc32 = 0;
++    }
+ 
+     mz_zip_print("Zip - Entry - Write Close (crc 0x%08" PRIx32 " cs %" PRId64 " ucs %" PRId64 ")\n", crc32,
+                  compressed_size, uncompressed_size);
+--- a/mz_zip_rw.c
++++ b/mz_zip_rw.c
+@@ -1386,7 +1386,9 @@
+     }
+ 
+ #ifndef MZ_ZIP_NO_CRYPTO
+-    if (mz_zip_attrib_is_dir(writer->file_info.external_fa, writer->file_info.version_madeby) != MZ_OK) {
++    /* The hash is one of the content before encryption, so encrypted entries have none */
++    if (!password &&
++        mz_zip_attrib_is_dir(writer->file_info.external_fa, writer->file_info.version_madeby) != MZ_OK) {
+         /* Start calculating hash */
+         writer->hash = mz_crypt_sha_create();
+         writer->hash_algorithm = MZ_HASH_SHA256;

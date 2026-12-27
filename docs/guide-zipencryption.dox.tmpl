@@ -20,6 +20,10 @@
     attacks; choose one of the AES methods explicitly when the data is sensitive and the recipient
     has a modern ZIP tool (7-Zip, WinRAR, Info-ZIP 6.1+, etc.).
 
+    AES is the encryption to use for content that must stay confidential: a traditional PKWARE entry has the CRC-32
+    checksum of its content next to it, as the format needs it. Entries encrypted with AES are written in version 2 of
+    the format, which has an authentication code instead of the checksum; both versions are read.
+
     Extracting an encrypted entry without supplying a password raises \c ZIP-PASSWORD-ERROR
     before any destination file is created, and extracting with an incorrect password raises
     \c ZIP-PASSWORD-ERROR with a "wrong password" message; no 0-byte garbage is left on disk.
