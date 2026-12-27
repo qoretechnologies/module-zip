@@ -27,13 +27,10 @@
 #ifndef _QORE_ZIP_ZIPINPUTSTREAM_H
 #define _QORE_ZIP_ZIPINPUTSTREAM_H
 
-#include "zip-module.h"
+#include "QoreZipFile.h"
 #include <qore/InputStream.h>
 
 #include <string>
-
-// Forward declaration
-class QoreZipFile;
 
 //! ZipInputStream - InputStream for reading a single entry from a ZIP archive
 /** @note This class is not thread-safe. Only one thread should access
@@ -47,7 +44,7 @@ public:
         @param entry_name the name of the entry being read
         @param xsink exception sink
     */
-    DLLLOCAL ZipInputStream(QoreZipFile* parent, void* reader, const std::string& entry_name, ExceptionSink* xsink);
+    DLLLOCAL ZipInputStream(QoreZipFile* parent, void* reader, bool has_password, const std::string& entry_name, ExceptionSink* xsink);
 
     //! Destructor
     DLLLOCAL virtual ~ZipInputStream();
@@ -73,11 +70,17 @@ public:
 
 private:
     QoreZipFile* parent;    //!< parent ZipFile object (not owned, for reference counting)
-    void* reader;           //!< minizip reader handle (not owned)
+    ZipEntryReader entry;   //!< the entry being read
     std::string entry_name; //!< name of the entry being read
-    bool entry_open;        //!< true if entry is currently open
+    bool encrypted = false; //!< true if the entry is encrypted
+    bool entry_open;        //!< true if the entry can be read
     bool eof;               //!< true if end of entry reached
     int peek_byte;          //!< buffered peek byte, -2 if none
+
+    //! Reads from the entry; checks it with its last bytes, so that these are given out only if it is right
+    DLLLOCAL int32_t readEntry(void* ptr, int64 limit, ExceptionSink* xsink);
+
+    DLLLOCAL int32_t raiseError(int32_t err, const char* what, ExceptionSink* xsink);
 };
 
 #endif // _QORE_ZIP_ZIPINPUTSTREAM_H

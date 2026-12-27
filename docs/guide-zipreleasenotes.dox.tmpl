@@ -10,6 +10,15 @@
     - @ref Qore::Zip::ZipFile::extractEntry() raises \c ZIP-SECURITY-ERROR for a symbolic link
     - \c skipped in @ref Qore::Zip::ZipExtractResult has the paths in the destination directory, also with options
       that change them
+    - the content of an entry is compared with its size and checksum, or the authentication code of AES entries, by
+      every method that reads it
+    - an encrypted entry is not read without a password by any method, also if it is empty
+    - @ref Qore::Zip::ZipFile::close(), @ref Qore::Zip::ZipFile::toData() and the destructor of an archive that is
+      still open raise \c ZIP-ERROR if the end of the archive cannot be written
+    - @ref Qore::Zip::ZipFile::recompress() and @ref Qore::Zip::ZipFile::replaceEntries() write to a new file next to
+      the archive, which replaces it only if it is complete and gets its permissions; the policy of a sandboxed program
+      must allow writing, creating and deleting for it; the new file has the name of the archive with a dot and six
+      characters added, and stays there if the process is killed meanwhile
 
     @section zip_1_1 zip Module Version 1.1
     - @ref Qore::Zip::ZipOutputStream buffers an entry until explicit close() and discards it on destruction

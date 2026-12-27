@@ -1,0 +1,46 @@
+--- a/mz_strm_buf.c
++++ b/mz_strm_buf.c
+@@ -334,8 +334,10 @@
+ int32_t mz_stream_buffered_close(void *stream) {
+     mz_stream_buffered *buffered = (mz_stream_buffered *)stream;
+     int32_t bytes_flushed = 0;
++    int32_t err = MZ_OK;
++    int32_t close_err = MZ_OK;
+ 
+-    mz_stream_buffered_flush(stream, &bytes_flushed);
++    err = mz_stream_buffered_flush(stream, &bytes_flushed);
+     mz_stream_buffered_print("Buffered - Close (flushed %" PRId32 ")\n", bytes_flushed);
+ 
+     if (buffered->readbuf_hits + buffered->readbuf_misses > 0) {
+@@ -352,7 +354,8 @@
+ 
+     mz_stream_buffered_reset(buffered);
+ 
+-    return mz_stream_close(buffered->stream.base);
++    close_err = mz_stream_close(buffered->stream.base);
++    return err != MZ_OK ? err : close_err;
+ }
+ 
+ int32_t mz_stream_buffered_error(void *stream) {
+--- a/mz_zip_rw.c
++++ b/mz_zip_rw.c
+@@ -1324,6 +1324,7 @@
+ int32_t mz_zip_writer_close(void *handle) {
+     mz_zip_writer *writer = (mz_zip_writer *)handle;
+     int32_t err = MZ_OK;
++    int32_t close_err = MZ_OK;
+ 
+     if (!writer)
+         return MZ_PARAM_ERROR;
+@@ -1339,7 +1340,10 @@
+     }
+ 
+     if (writer->split_stream) {
+-        mz_stream_split_close(writer->split_stream);
++        /* The last part of the archive is written here */
++        close_err = mz_stream_split_close(writer->split_stream);
++        if (err == MZ_OK)
++            err = close_err;
+         mz_stream_split_delete(&writer->split_stream);
+     }
+ 

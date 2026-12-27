@@ -27,27 +27,58 @@
 #include "ZipInputStream.h"
 #include "QoreZipFile.h"
 
-ZipInputStream::ZipInputStream(QoreZipFile* p, void* r, const std::string& name, ExceptionSink* xsink)
-    : parent(p), reader(r), entry_name(name), entry_open(false), eof(false), peek_byte(-2) {
-    // Open the entry for reading
-    int32_t err = mz_zip_reader_entry_open(reader);
+ZipInputStream::ZipInputStream(QoreZipFile* p, void* r, bool has_password, const std::string& name, ExceptionSink* xsink)
+    : parent(p), entry(r, has_password), entry_name(name), entry_open(false), eof(false), peek_byte(-2) {
+    mz_zip_file* info = nullptr;
+    int32_t err = mz_zip_reader_entry_get_info(r, &info);
+    if (err == MZ_OK) {
+        encrypted = info->flag & MZ_ZIP_FLAG_ENCRYPTED;
+        // Open the entry for reading
+        err = entry.open();
+    }
     if (err != MZ_OK) {
-        xsink->raiseException("ZIP-STREAM-ERROR", "failed to open entry '%s' for streaming: error %d",
-                              entry_name.c_str(), err);
+        raiseError(err, "failed to open", xsink);
         return;
     }
     entry_open = true;
 }
 
 ZipInputStream::~ZipInputStream() {
-    if (entry_open) {
-        mz_zip_reader_entry_close(reader);
-        entry_open = false;
-    }
+    // before the parent can be closed
+    entry.close();
     // Decrement the parent's active stream count
     if (parent) {
         parent->derefStream();
     }
+}
+
+int32_t ZipInputStream::raiseError(int32_t err, const char* what, ExceptionSink* xsink) {
+    entry_open = false;
+    if (QoreZipFile::isPasswordError(err, encrypted)) {
+        xsink->raiseException("ZIP-PASSWORD-ERROR", "%s entry '%s': no password, wrong password, or damaged data (minizip error %d)",
+            what, entry_name.c_str(), err);
+    } else {
+        xsink->raiseException("ZIP-STREAM-ERROR", "%s entry '%s': %serror %d", what, entry_name.c_str(),
+            err == MZ_CRC_ERROR ? "the data is damaged: " : "", err);
+    }
+    return -1;
+}
+
+int32_t ZipInputStream::readEntry(void* ptr, int64 limit, ExceptionSink* xsink) {
+    int32_t rc = entry.read(ptr, static_cast<int32_t>(std::min<int64>(limit, INT32_MAX)));
+    if (rc > 0 && entry.complete()) {
+        // at the end or longer than it should be
+        char c;
+        int32_t err = entry.read(&c, 1);
+        if (err) {
+            rc = err;
+        } else {
+            eof = true;
+        }
+    } else if (!rc) {
+        eof = true;
+    }
+    return rc < 0 ? raiseError(rc, "error reading", xsink) : rc;
 }
 
 int64 ZipInputStream::read(void* ptr, int64 limit, ExceptionSink* xsink) {
@@ -56,38 +87,23 @@ int64 ZipInputStream::read(void* ptr, int64 limit, ExceptionSink* xsink) {
         return 0;
     }
 
-    if (eof) {
-        return 0;
-    }
-
     char* buf = static_cast<char*>(ptr);
     int64 total_read = 0;
 
     // First, return any buffered peek byte
-    if (peek_byte >= 0) {
+    if (peek_byte >= 0 && limit > 0) {
         buf[0] = static_cast<char>(peek_byte);
         peek_byte = -2;
         buf++;
         limit--;
         total_read++;
-        if (limit <= 0) {
-            return total_read;
-        }
+    }
+    if (eof || limit <= 0) {
+        return total_read;
     }
 
-    // Read from the entry
-    int32_t bytes_read = mz_zip_reader_entry_read(reader, buf, static_cast<int32_t>(limit));
-    if (bytes_read < 0) {
-        xsink->raiseException("ZIP-STREAM-ERROR", "error reading entry '%s': error %d",
-                              entry_name.c_str(), bytes_read);
-        return 0;
-    }
-
-    if (bytes_read == 0) {
-        eof = true;
-    }
-
-    return total_read + bytes_read;
+    int32_t bytes_read = readEntry(buf, limit, xsink);
+    return bytes_read < 0 ? 0 : total_read + bytes_read;
 }
 
 int64 ZipInputStream::peek(ExceptionSink* xsink) {
@@ -96,26 +112,22 @@ int64 ZipInputStream::peek(ExceptionSink* xsink) {
         return -2;
     }
 
-    if (eof) {
-        return -1;
-    }
-
     // Return buffered peek byte if available
     if (peek_byte >= 0) {
         return peek_byte;
     }
 
-    // Read one byte and buffer it
-    uint8_t byte;
-    int32_t bytes_read = mz_zip_reader_entry_read(reader, &byte, 1);
-    if (bytes_read < 0) {
-        xsink->raiseException("ZIP-STREAM-ERROR", "error peeking entry '%s': error %d",
-                              entry_name.c_str(), bytes_read);
-        return -2;
+    if (eof) {
+        return -1;
     }
 
-    if (bytes_read == 0) {
-        eof = true;
+    // Read one byte and buffer it
+    uint8_t byte;
+    int32_t bytes_read = readEntry(&byte, 1, xsink);
+    if (bytes_read < 0) {
+        return -2;
+    }
+    if (!bytes_read) {
         return -1;
     }
 

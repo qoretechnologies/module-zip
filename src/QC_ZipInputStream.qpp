@@ -40,6 +40,10 @@ while (*binary data = is.read(65536)) {
 }
     @endcode
 
+    The size and the checksum of the content are compared at its end: with a damaged entry, read() or peek() raises an
+    exception there instead of returning the last bytes. What was read before is not checked yet, so use it only after
+    the whole entry was read. An entry that is not read to its end is not checked.
+
     @note This class is not thread-safe. Concurrent access from multiple threads requires external synchronization.
 
     @see ZipFile::openRead()
@@ -65,7 +69,8 @@ ZipInputStream::destructor() {
 
     @return the data read as binary, or @ref nothing if the end of the stream has been reached
 
-    @throw ZIP-STREAM-ERROR if an error occurs while reading
+    @throw ZIP-STREAM-ERROR if an error occurs while reading, or the content is damaged
+    @throw ZIP-PASSWORD-ERROR the entry is encrypted, and the password is wrong or the data is damaged
 
     @see peek()
 */
@@ -76,7 +81,8 @@ ZipInputStream::destructor() {
 //! Peeks the next byte from the stream without consuming it
 /** @return the next byte available to be read (0-255), or -1 if the end of the stream has been reached
 
-    @throw ZIP-STREAM-ERROR if an error occurs while peeking
+    @throw ZIP-STREAM-ERROR if an error occurs while peeking, or the content is damaged
+    @throw ZIP-PASSWORD-ERROR the entry is encrypted, and the password is wrong or the data is damaged
 
     @see read()
 */

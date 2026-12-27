@@ -8,7 +8,16 @@
     \c "ZIP-PASSWORD-ERROR" when an encrypted entry needs a password or a supplied password is
     wrong, and \c "ZIP-SECURITY-ERROR" for path-traversal attempts or unsafe symlink targets.
     Names, places and link targets are checked for all entries before the first one is written, so no file or
-    directory is made when an archive is refused:
+    directory is made when an archive is refused.
+
+    Every method that returns, extracts or copies the content of an entry compares it with the size and the checksum
+    in the archive, and an AES entry with its authentication code. Damaged content raises \c "ZIP-ERROR", a
+    @ref Qore::Zip::ZipInputStream "ZipInputStream" raises \c "ZIP-STREAM-ERROR" at the end of the entry, and an
+    encrypted entry raises \c "ZIP-PASSWORD-ERROR", as damage cannot be told from a wrong password there:
+
+    An encrypted entry is not read without a password, also if it is empty. The error of a disk that is full is raised
+    when the data is written or by @ref Qore::Zip::ZipFile::close() "ZipFile::close()", which writes the end of the
+    archive. \c ZipFile::recompress() and \c ZipFile::replaceEntries() leave the archive as it is after any error.
 
     @code{.py}
 try {
