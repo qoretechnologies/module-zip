@@ -30,6 +30,7 @@
       the entry was; without the right password it raises \c ZIP-PASSWORD-ERROR for such an entry. The \c password of
       the \c replace action of the \c ZipDataProvider module and of <tt>qzip replace</tt> is used for it
     - @ref Qore::Zip::ZipFile::diff() compares the sizes as well, and the stored data of entries without a checksum
+      (AES entries of version 2), whatever their checksum field has
     - entries encrypted with AES are written in version 2 of the format, and \c crc32 in
       @ref Qore::Zip::ZipEntryInfo is 0 for them; entries of version 1 are read as before
 

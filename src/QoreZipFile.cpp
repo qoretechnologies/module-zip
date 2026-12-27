@@ -155,6 +155,14 @@ static int32_t zip_write_data(void* writer, const BinaryNode* data, mz_zip_file*
     return mz_zip_writer_add_info(writer, &cursor, read_chunk, file_info);
 }
 
+//! Returns true if an entry has a checksum of its content
+/** The content of an AES entry of version 2 has an authentication code only: its checksum field says nothing, whatever
+    value it has.
+*/
+static bool zip_has_checksum(const mz_zip_file* file_info) {
+    return !(file_info->flag & MZ_ZIP_FLAG_ENCRYPTED) || file_info->aes_version < 2;
+}
+
 //! Returns the encryption method of an entry
 static int zip_encryption_method(const mz_zip_file* file_info) {
     if (!(file_info->flag & MZ_ZIP_FLAG_ENCRYPTED)) {
@@ -587,8 +595,7 @@ int32_t ZipEntryReader::open() {
     }
     size = info->uncompressed_size;
     crc = info->crc;
-    // the checksum of encrypted AE-2 entries is 0; they have an authentication code
-    has_crc = !(info->flag & MZ_ZIP_FLAG_ENCRYPTED) || info->aes_version < 2;
+    has_crc = zip_has_checksum(info);
     err = mz_zip_reader_entry_open(reader);
     is_open = err == MZ_OK;
     return err;
@@ -2427,7 +2434,7 @@ QoreHashNode* QoreZipFile::replaceEntries(const char* archive_path, const QoreHa
                         break;
                     }
                     if (entry_err != MZ_OK) {
-                        raiseMzError(xsink, entry_err, "replace entry", entry_name.c_str(), nullptr, true);
+                        raiseMzError(xsink, entry_err, "replace", entry_name.c_str(), nullptr, true);
                         break;
                     }
                 }
@@ -2506,12 +2513,6 @@ static bool zip_same_value(const QoreHashNode* h1, const QoreHashNode* h2, const
     return h1->getKeyValue(key).getAsBigInt() == h2->getKeyValue(key).getAsBigInt();
 }
 
-//! Returns true if the checksum of a ZipEntryInfo hash says nothing about the content
-static bool zip_no_checksum(const QoreHashNode* h) {
-    return !h->getKeyValue("crc32").getAsBigInt()
-        && h->getKeyValue("encryption_method").getAsBigInt() >= ZIP_EM_AES_128;
-}
-
 //! Fills the buffer with stored data; returns the number of bytes, less than the size only at the end, or an error
 static int32_t zip_read_stored(void* zip_handle, std::vector<char>& buf) {
     size_t size = 0;
@@ -2528,38 +2529,55 @@ static int32_t zip_read_stored(void* zip_handle, std::vector<char>& buf) {
     return (int32_t)size;
 }
 
-//! Goes to an entry by its number and opens it to read the data as it is stored
-/** @param positions the positions of all entries in the central directory; they are read with the first call, so that
-    each entry is found at once
-*/
-static int32_t zip_open_stored(void* reader, size_t entry, std::vector<int64_t>& positions, void** zip_handle) {
-    int32_t err = mz_zip_reader_get_zip_handle(reader, zip_handle);
-    if (err != MZ_OK) {
-        return err;
-    }
-    if (positions.empty()) {
-        for (err = mz_zip_goto_first_entry(*zip_handle); err == MZ_OK; err = mz_zip_goto_next_entry(*zip_handle)) {
-            positions.push_back(mz_zip_get_entry(*zip_handle));
+bool QoreZipFile::getStoredEntry(size_t entry, std::vector<ZipStoredEntry>& stored, ZipStoredEntry& rv,
+        ExceptionSink* xsink) {
+    if (stored.empty()) {
+        void* zip_handle = nullptr;
+        int32_t err = mz_zip_reader_get_zip_handle(reader, &zip_handle);
+        if (err == MZ_OK) {
+            err = mz_zip_goto_first_entry(zip_handle);
+        }
+        while (err == MZ_OK) {
+            mz_zip_file* info = nullptr;
+            err = mz_zip_entry_get_info(zip_handle, &info);
+            if (err == MZ_OK) {
+                ZipStoredEntry e;
+                e.position = mz_zip_get_entry(zip_handle);
+                e.has_checksum = zip_has_checksum(info);
+                stored.push_back(e);
+                err = mz_zip_goto_next_entry(zip_handle);
+            }
         }
         if (err != MZ_END_OF_LIST) {
-            positions.clear();
-            return err;
+            stored.clear();
+            raiseMzError(xsink, err, "compare entries", nullptr, nullptr, false);
+            return false;
         }
     }
-    if (entry >= positions.size()) {
-        return MZ_END_OF_LIST;
+    if (entry >= stored.size()) {
+        raiseMzError(xsink, MZ_END_OF_LIST, "compare entries", nullptr, nullptr, false);
+        return false;
     }
-    err = mz_zip_goto_entry(*zip_handle, positions[entry]);
+    rv = stored[entry];
+    return true;
+}
+
+//! Goes to an entry and opens it to read the data as it is stored
+static int32_t zip_open_stored(void* reader, int64_t position, void** zip_handle) {
+    int32_t err = mz_zip_reader_get_zip_handle(reader, zip_handle);
+    if (err == MZ_OK) {
+        err = mz_zip_goto_entry(*zip_handle, position);
+    }
     return err == MZ_OK ? mz_zip_entry_read_open(*zip_handle, 1, nullptr) : err;
 }
 
-bool QoreZipFile::sameStoredData(QoreZipFile& zip1, size_t entry1, std::vector<int64_t>& positions1,
-        QoreZipFile& zip2, size_t entry2, std::vector<int64_t>& positions2, ExceptionSink* xsink) {
+bool QoreZipFile::sameStoredData(QoreZipFile& zip1, int64_t position1, QoreZipFile& zip2, int64_t position2,
+        ExceptionSink* xsink) {
     void* h1 = nullptr;
     void* h2 = nullptr;
-    int32_t err = zip_open_stored(zip1.reader, entry1, positions1, &h1);
+    int32_t err = zip_open_stored(zip1.reader, position1, &h1);
     if (err == MZ_OK) {
-        err = zip_open_stored(zip2.reader, entry2, positions2, &h2);
+        err = zip_open_stored(zip2.reader, position2, &h2);
         if (err != MZ_OK) {
             mz_zip_entry_close(h1);
         }
@@ -2659,8 +2677,8 @@ QoreHashNode* QoreZipFile::diff(const char* archive1, const char* archive2, Exce
     ReferenceHolder<QoreListNode> modified(new QoreListNode(autoHashTypeInfo), xsink);
     ReferenceHolder<QoreListNode> unchanged(new QoreListNode(hashdeclZipEntryInfo->getTypeInfo(true)), xsink);
 
-    // the places of the entries in both archives, for entries without a checksum
-    std::vector<int64_t> positions1, positions2;
+    // what the lists do not have of the entries of both archives; read when the first encrypted entry is compared
+    std::vector<ZipStoredEntry> stored1, stored2;
 
     // Check entries in archive1
     for (auto& p : map1) {
@@ -2671,12 +2689,20 @@ QoreHashNode* QoreZipFile::diff(const char* archive1, const char* archive2, Exce
         }
         const QoreHashNode* h1 = list1->retrieveEntry(p.second.index).get<const QoreHashNode>();
         const QoreHashNode* h2 = list2->retrieveEntry(it2->second.index).get<const QoreHashNode>();
-        bool same = p.second.crc32 == it2->second.crc32 && zip_same_value(h1, h2, "size");
-        // AES entries of version 2 have no checksum, so only the same stored data shows that they are the same
-        if (same && (zip_no_checksum(h1) || zip_no_checksum(h2))) {
+        bool same = zip_same_value(h1, h2, "size");
+        ZipStoredEntry e1, e2;
+        if (same && (h1->getKeyValue("is_encrypted").getAsBool() || h2->getKeyValue("is_encrypted").getAsBool())
+                && (!zip1.getStoredEntry(p.second.index, stored1, e1, xsink)
+                    || !zip2.getStoredEntry(it2->second.index, stored2, e2, xsink))) {
+            return nullptr;
+        }
+        if (same && e1.has_checksum && e2.has_checksum) {
+            same = p.second.crc32 == it2->second.crc32;
+        } else if (same) {
+            // only the same stored data shows that they are the same, whatever is in the checksum field
             same = zip_same_value(h1, h2, "encryption_method") && zip_same_value(h1, h2, "compression_method")
                 && zip_same_value(h1, h2, "compressed_size")
-                && sameStoredData(zip1, p.second.index, positions1, zip2, it2->second.index, positions2, xsink);
+                && sameStoredData(zip1, e1.position, zip2, e2.position, xsink);
             if (*xsink) {
                 return nullptr;
             }

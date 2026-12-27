@@ -824,6 +824,12 @@ public class ExtractCheckTest inherits QUnit::Test {
         return rv;
     }
 
+    #! Four bytes, the lowest one first
+    private static binary toLsb(int v) {
+        return parse_hex_string(sprintf("%02x%02x%02x%02x", v & 255, (v >> 8) & 255, (v >> 16) & 255,
+            (v >> 24) & 255));
+    }
+
     #! changes one byte of an archive that has one entry and no comment
     private static binary damage(binary data, string what) {
         # the last six bytes of the end record: the offset of the directory and the length of the comment
@@ -1228,6 +1234,23 @@ public class ExtractCheckTest inherits QUnit::Test {
         assertEq("new", zip.readText("a.txt"));
     }
 
+    #! Sets the checksum field in the directory of the only encrypted entry, the last one, and its AES version
+    private static binary checksumField(binary data, int number, *int version) {
+        int pos = lsb(data, data.size() - 6, 4);
+        # the last entry of the directory
+        for (int i = 1; i < lsb(data, data.size() - 12, 2); ++i) {
+            pos += 46 + lsb(data, pos + 28, 2) + lsb(data, pos + 30, 2) + lsb(data, pos + 32, 2);
+        }
+        binary rv = data.substr(0, pos + 16) + toLsb(number) + data.substr(pos + 20);
+        if (version) {
+            # the ID and the size of the field, and version 2
+            string aes = "0199" "0700" "0200" "4145";
+            int field = pos + 46 + make_hex_string(rv.substr(pos + 46)).find(aes) / 2;
+            rv = rv.substr(0, field + 4) + toLsb(version).substr(0, 2) + rv.substr(field + 6);
+        }
+        return rv;
+    }
+
     #! what diff() says about the entry "a.txt" of two archives
     private string compared(binary old, binary new_data) {
         string dir = scene();
@@ -1272,6 +1295,27 @@ public class ExtractCheckTest inherits QUnit::Test {
             assertEq("unchanged", compared(make(text), make(text, NOTHING, 3)), "not encrypted");
             assertEq("modified", compared(make(text), make(other)), "not encrypted, other content");
             assertEq("unchanged", compared(make(text, ZIP_EM_TRAD_PKWARE), make(text)), "the old encryption");
+        }
+        # the checksum field of an AES entry of version 2 says nothing, whatever it has
+        foreach int number in (0, 1, 0x11223344) {
+            binary one = checksumField(make("text one", ZIP_EM_AES_256), number);
+            binary two = checksumField(make("text two", ZIP_EM_AES_256), number);
+            foreach binary data in ((one, two)) {
+                ZipFile zip(data);
+                zip.setPassword("invented");
+                assertEq((number, data === one ? "text one" : "text two"),
+                    (zip.getEntry("a.txt").crc32, zip.readText("a.txt")), "readable");
+            }
+            string what = sprintf("checksum field %d", number);
+            assertEq("modified", compared(one, two), what);
+            assertEq("unchanged", compared(one, one), what);
+            assertEq("unchanged", compared(one, checksumField(one, number + 1)), what + ": another number");
+            # behind other entries, encrypted and not
+            assertEq("modified", compared(two, checksumField(make("text one", ZIP_EM_AES_256, 3), number)), what);
+            # an entry of version 1 has a checksum, which decides
+            assertEq("unchanged", compared(checksumField(one, number, 1), checksumField(two, number, 1)), what);
+            assertEq("modified", compared(checksumField(one, number, 1), checksumField(one, number + 1, 1)), what);
+            assertEq("modified", compared(checksumField(one, number, 1), two), what + ": two versions");
         }
         # content that has the checksum 0, as an empty one has
         assertEq(0, new ZipFile(make(<9d0ad96d>)).getEntry("a.txt").crc32);

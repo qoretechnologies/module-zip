@@ -674,7 +674,9 @@ nothing ZipFile::addPath(string path, *string root_path, *hash<ZipAddOptions> op
         a \c "data" key containing binary data)
     @param delete_names list of entry names to remove
     @param password the password of the encrypted entries that are replaced; the new content is encrypted with it, with
-        the encryption method of the entry; it is not needed for entries that are copied or deleted
+        the encryption method of the entry; it is not needed for entries that are copied or deleted. For an entry
+        without content that has the traditional encryption, one of 256 wrong passwords is accepted, and the new
+        content is encrypted with it: the format has only one byte to check there
 
     @return a hash with \c success (bool), \c replaced_count, \c deleted_count, and
         \c copied_count fields
