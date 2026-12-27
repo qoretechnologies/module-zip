@@ -26,6 +26,10 @@
     - a @ref Qore::Zip::ZipInputStream keeps its archive open if the @ref Qore::Zip::ZipFile object is destroyed first
     - @ref Qore::Zip::ZipFile::recompress() uses a compression level of 0 and
       @ref Qore::Zip::ZIP_EM_NONE as given; before, they were taken as the default
+    - @ref Qore::Zip::ZipFile::replaceEntries() takes a password and encrypts the new content of an encrypted entry as
+      the entry was; without the right password it raises \c ZIP-PASSWORD-ERROR for such an entry. The \c password of
+      the \c replace action of the \c ZipDataProvider module and of <tt>qzip replace</tt> is used for it
+    - @ref Qore::Zip::ZipFile::diff() compares the sizes as well, and the stored data of entries without a checksum
     - entries encrypted with AES are written in version 2 of the format, and \c crc32 in
       @ref Qore::Zip::ZipEntryInfo is 0 for them; entries of version 1 are read as before
 

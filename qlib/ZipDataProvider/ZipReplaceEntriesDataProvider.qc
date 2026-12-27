@@ -75,7 +75,7 @@ public class ZipReplaceEntriesDataProvider inherits AbstractDataProvider {
             request.archive_path));
 
         return ZipFile::replaceEntries(request.archive_path, request.replacements,
-            cast<*list<string>>(request.delete_names));
+            cast<*list<string>>(request.delete_names), request.password);
     }
 }
 }

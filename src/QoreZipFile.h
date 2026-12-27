@@ -216,8 +216,16 @@ public:
     DLLLOCAL void deleteEntry(const char* name, ExceptionSink* xsink);
 
     //! Replace or delete entries in an archive (static — operates on closed archive files)
+    /** the new content of an encrypted entry is encrypted with the password in the same way as the entry was
+    */
     DLLLOCAL static QoreHashNode* replaceEntries(const char* archive_path, const QoreHashNode* replacements,
-                                                  const QoreListNode* delete_names, ExceptionSink* xsink);
+                                                  const QoreListNode* delete_names, const char* pwd,
+                                                  ExceptionSink* xsink);
+
+    //! Compares the stored data of two entries, without decryption; returns true if they are the same
+    DLLLOCAL static bool sameStoredData(QoreZipFile& zip1, size_t entry1, std::vector<int64_t>& positions1,
+                                        QoreZipFile& zip2, size_t entry2, std::vector<int64_t>& positions2,
+                                        ExceptionSink* xsink);
 
     //! Compare two archives and return differences
     DLLLOCAL static QoreHashNode* diff(const char* archive1, const char* archive2, ExceptionSink* xsink);

@@ -65,6 +65,8 @@ public class ExtractCheckTest inherits QUnit::Test {
         addTestCase("encrypted content without a password", \noPasswordTest());
         addTestCase("what is written with encrypted content", \encryptedFieldsTest());
         addTestCase("recompress() without compression or encryption", \recompressTest());
+        addTestCase("replaceEntries() with encrypted entries", \replaceEncryptedTest());
+        addTestCase("diff() with encrypted entries", \diffEncryptedTest());
         addTestCase("AES entries of version 1", \version1Test());
         addTestCase("encrypted archives of other programs", \otherProgramsTest());
         addTestCase("an archive that cannot be written to its end", \limitedTest());
@@ -1157,6 +1159,138 @@ public class ExtractCheckTest inherits QUnit::Test {
         assertEq(ZIP_CM_STORE, recompressed(NOTHING, 0).compression_method, "level 0");
         assertEq(ZIP_CM_DEFLATE, recompressed(NOTHING, 6).compression_method, "level 6");
         assertEq(ZIP_CM_DEFLATE, recompressed().compression_method, "the default level");
+    }
+
+    replaceEncryptedTest() {
+        hash<string, int> methods = {
+            "old encryption": ZIP_EM_TRAD_PKWARE,
+            "AES-128": ZIP_EM_AES_128,
+            "AES-192": ZIP_EM_AES_192,
+            "AES-256": ZIP_EM_AES_256,
+        };
+        string path = scene() + "/a.zip";
+        foreach hash<auto> method in (methods.pairIterator()) {
+            {
+                ZipFile zip(path, "w");
+                zip.addText("plain.txt", "plain");
+                foreach string name in ("a.txt", "copy.txt") {
+                    zip.addText(name, "old", NOTHING, <ZipAddOptions>{
+                        "password": "invented",
+                        "encryption_method": method.value,
+                    });
+                }
+                zip.close();
+            }
+            binary data = File::readBinaryFile(path);
+            foreach *string password in (NOTHING, "", "other") {
+                string what = sprintf("%s, password %y", method.key, password);
+                assertThrows("ZIP-PASSWORD-ERROR", \ZipFile::replaceEntries(),
+                    (path, {"a.txt": binary("new")}, NOTHING, password), what);
+                assertEq(data, File::readBinaryFile(path), what + ": the archive stays as it was");
+            }
+            # the password is not needed for entries that are copied or deleted
+            ZipFile::replaceEntries(path, {"plain.txt": binary("new")});
+            assertFalse(new ZipFile(path, "r").getEntry("plain.txt").is_encrypted, method.key);
+
+            ZipFile::replaceEntries(path, {"plain.txt": binary("newer"), "a.txt": binary("new")}, NOTHING, "invented");
+            ZipFile zip(path, "r");
+            assertEq({"plain.txt": ZIP_EM_NONE, "a.txt": method.value, "copy.txt": method.value},
+                map {$1.name: $1.encryption_method}, zip.entries(), method.key + ": encryption");
+            assertEq("newer", zip.readText("plain.txt"), method.key);
+            assertThrows("ZIP-PASSWORD-ERROR", \zip.readText(), "a.txt", method.key);
+            zip.setPassword("invented");
+            assertEq(("new", "old"), (zip.readText("a.txt"), zip.readText("copy.txt")), method.key + ": content");
+            zip.close();
+
+            ZipFile::replaceEntries(path, NOTHING, ("a.txt",));
+            assertEq(("plain.txt", "copy.txt"), map $1.name, new ZipFile(path, "r").entries(),
+                method.key + ": deleted");
+        }
+
+        # the old encryption compares one byte when an entry is opened, which is right by chance with these passwords
+        binary data = parse_hex_string("504b030414000900080033809b5d00000000000000002800000005000000612e74787487037e7c44627d"
+            + "52a5126f8b5c4e0468114f288d7f55ca62a63c493b389a58504b0708fbc09e631f00000028000000504b"
+            + "0102000014000900080033809b5dfbc09e631f0000002800000005000000000000000000000000000000"
+            + "0000612e747874504b0506000000000100010033000000520000000000");
+        {
+            File f();
+            f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+            f.write(data);
+        }
+        foreach string password in ("wrong-110", "wrong-165", "wrong-330", "wrong-513", "wrong-798") {
+            assertThrows("ZIP-PASSWORD-ERROR", \ZipFile::replaceEntries(),
+                (path, {"a.txt": binary("new")}, NOTHING, password), password);
+            assertEq(data, File::readBinaryFile(path), password + ": the archive stays as it was");
+        }
+        ZipFile::replaceEntries(path, {"a.txt": binary("new")}, NOTHING, "invented");
+        ZipFile zip(path, "r");
+        zip.setPassword("invented");
+        assertEq("new", zip.readText("a.txt"));
+    }
+
+    #! what diff() says about the entry "a.txt" of two archives
+    private string compared(binary old, binary new_data) {
+        string dir = scene();
+        foreach hash<auto> file in ({"old": old, "new": new_data}.pairIterator()) {
+            File f();
+            f.open2(dir + "/" + file.key, O_CREAT | O_WRONLY);
+            f.write(file.value);
+            f.close();
+        }
+        hash<ZipDiffResult> diff = ZipFile::diff(dir + "/old", dir + "/new");
+        return foldl $1 + ", " + $2, (map $1, ("added", "deleted", "modified", "unchanged"),
+            inlist("a.txt", map $1.name ?? $1.old.name, diff{$1}));
+    }
+
+    diffEncryptedTest() {
+        code make = binary sub (data text, *int method, int before = 0) {
+            ZipFile zip();
+            # another place in the archive
+            map zip.addText("before" + $1, "x"), xrange(0, before);
+            zip.add("a.txt", binary(text), <ZipAddOptions>{
+                "compression_method": ZIP_CM_STORE,
+                "password": method ? "invented" : NOTHING,
+                "encryption_method": method,
+            });
+            return zip.toData();
+        };
+        # content that is larger than the buffers of the comparison
+        string big = strmul("0123456789abcdef", 10000);
+        foreach string text in ("one", big) {
+            string other = text.substr(0, text.size() - 1) + "#";
+            binary aes = make(text, ZIP_EM_AES_256);
+            assertEq("unchanged", compared(aes, aes), "the same");
+            assertEq("modified", compared(aes, make(other, ZIP_EM_AES_256)), "same size, other content");
+            assertEq("modified", compared(aes, make(text + "#", ZIP_EM_AES_256)), "other size");
+            assertEq("modified", compared(aes, make(text, ZIP_EM_AES_128)), "other encryption");
+            assertEq("modified", compared(aes, make(text)), "one is not encrypted");
+            assertEq("modified", compared(make(text), aes), "the other is not encrypted");
+            # one bit of the content, and of the authentication code
+            assertEq("modified", compared(aes, damage(aes, "first byte")), "one byte");
+            assertEq("modified", compared(aes, damage(aes, "last byte")), "the last byte");
+            # entries with a checksum
+            assertEq("unchanged", compared(make(text), make(text, NOTHING, 3)), "not encrypted");
+            assertEq("modified", compared(make(text), make(other)), "not encrypted, other content");
+            assertEq("unchanged", compared(make(text, ZIP_EM_TRAD_PKWARE), make(text)), "the old encryption");
+        }
+        # content that has the checksum 0, as an empty one has
+        assertEq(0, new ZipFile(make(<9d0ad96d>)).getEntry("a.txt").crc32);
+        assertEq("modified", compared(make(<9d0ad96d>), make("")), "checksum 0, other size");
+        assertEq("modified", compared(make(<9d0ad96d>), make("text", ZIP_EM_AES_256)), "checksum 0, encrypted");
+        assertEq("modified", compared(make("text", ZIP_EM_AES_256), make(<9d0ad96d>)), "encrypted, checksum 0");
+        assertEq("unchanged", compared(make(<9d0ad96d>), make(<9d0ad96d>)), "checksum 0, the same");
+        # an entry that was copied, at another place
+        string path = scene() + "/a.zip";
+        {
+            ZipFile zip(path, "w");
+            zip.addText("first.txt", "first");
+            zip.addText("a.txt", big, NOTHING,
+                <ZipAddOptions>{"password": "invented", "encryption_method": ZIP_EM_AES_256});
+            zip.close();
+        }
+        binary old = File::readBinaryFile(path);
+        ZipFile::replaceEntries(path, NOTHING, ("first.txt",));
+        assertEq("unchanged", compared(old, File::readBinaryFile(path)), "copied");
     }
 
     version1Test() {

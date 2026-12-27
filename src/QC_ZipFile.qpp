@@ -673,11 +673,15 @@ nothing ZipFile::addPath(string path, *string root_path, *hash<ZipAddOptions> op
     @param replacements hash mapping entry names to replacement binary data (or hashes with
         a \c "data" key containing binary data)
     @param delete_names list of entry names to remove
+    @param password the password of the encrypted entries that are replaced; the new content is encrypted with it, with
+        the encryption method of the entry; it is not needed for entries that are copied or deleted
 
     @return a hash with \c success (bool), \c replaced_count, \c deleted_count, and
         \c copied_count fields
 
     @throw ZIP-ERROR error processing the archive; it stays as it is then
+    @throw ZIP-PASSWORD-ERROR an entry that is replaced is encrypted, and there is no password, or it is wrong, or the
+        content of the entry is damaged; the archive stays as it is then
 
     @par Example:
     @code{.py}
@@ -688,13 +692,17 @@ ZipFile::replaceEntries("archive.zip",
     @endcode
 */
 static hash<auto> ZipFile::replaceEntries(string archive_path, *hash<auto> replacements,
-    *list<string> delete_names) [dom=FILESYSTEM;flags=NAMED_ARGS] {
-    return QoreZipFile::replaceEntries(archive_path->c_str(), replacements, delete_names, xsink);
+    *list<string> delete_names, *string password) [dom=FILESYSTEM;flags=NAMED_ARGS] {
+    return QoreZipFile::replaceEntries(archive_path->c_str(), replacements, delete_names,
+        password ? password->c_str() : nullptr, xsink);
 }
 
 //! Compares two ZIP archives and returns the differences
-/** Compares entries by name and CRC32 checksum to detect added, deleted, modified,
+/** Compares entries by name, size and CRC32 checksum to detect added, deleted, modified,
     and unchanged entries without extracting any data.
+
+    AES entries of version 2 have no checksum: they are unchanged if their stored data is the same, for example if the
+    entry was copied. An entry that was encrypted again is reported as modified, also if its content is the same.
 
     @param archive1 path to the first archive (base)
     @param archive2 path to the second archive (target)

@@ -830,7 +830,9 @@ class QZip {
         hash<auto> opts = parseOpts(CommonOpts);
         if (opts.help) {
             printUsage("qzip replace " + c.cyan("<archive>") + " " + c.cyan("<entry>=<file>")
-                + " [entry=file...]", ());
+                + " [entry=file...]", (
+                {"flags": "-p, --password <pw>", "desc": "Password of the encrypted entries that are replaced"},
+            ));
             exit(0);
         }
 
@@ -857,7 +859,7 @@ class QZip {
             replacements{entry_name} = ReadOnlyFile::readBinaryFile(file_path);
         }
 
-        hash<auto> result = ZipFile::replaceEntries(archive_path, replacements);
+        hash<auto> result = ZipFile::replaceEntries(archive_path, replacements, NOTHING, opts.password);
 
         printf("%s replaced %s in %s (%s entries kept)\n",
             c.success("OK"),
