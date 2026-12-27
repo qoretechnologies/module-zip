@@ -57,6 +57,14 @@ enum ZipMode {
     ZIP_MODE_MEMORY = 3
 };
 
+//! What diff() must know of an entry beside its ZipEntryInfo hash
+struct ZipStoredEntry {
+    //! the position in the central directory
+    int64_t position = 0;
+    //! false for AES entries of version 2
+    bool has_checksum = true;
+};
+
 //! Reads the content of the current entry of a reader and checks it at its end
 /** Every method that gives out or copies content uses this class. An entry whose end was not reached is not checked.
 */
@@ -216,8 +224,25 @@ public:
     DLLLOCAL void deleteEntry(const char* name, ExceptionSink* xsink);
 
     //! Replace or delete entries in an archive (static — operates on closed archive files)
+    /** the new content of an encrypted entry is encrypted with the password in the same way as the entry was
+    */
     DLLLOCAL static QoreHashNode* replaceEntries(const char* archive_path, const QoreHashNode* replacements,
-                                                  const QoreListNode* delete_names, ExceptionSink* xsink);
+                                                  const QoreListNode* delete_names, const char* pwd,
+                                                  ExceptionSink* xsink);
+
+    //! Gets what diff() must know of an entry by its number
+    /** @param entry the number of the entry in the archive
+        @param stored the data of all entries; they are read with the first call, so that each entry is found at once
+        @param rv the data of the entry
+
+        @return false if an exception was raised
+    */
+    DLLLOCAL bool getStoredEntry(size_t entry, std::vector<ZipStoredEntry>& stored, ZipStoredEntry& rv,
+                                 ExceptionSink* xsink);
+
+    //! Compares the stored data of two entries, without decryption; returns true if they are the same
+    DLLLOCAL static bool sameStoredData(QoreZipFile& zip1, int64_t position1, QoreZipFile& zip2, int64_t position2,
+                                        ExceptionSink* xsink);
 
     //! Compare two archives and return differences
     DLLLOCAL static QoreHashNode* diff(const char* archive1, const char* archive2, ExceptionSink* xsink);

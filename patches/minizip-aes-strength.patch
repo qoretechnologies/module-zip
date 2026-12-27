@@ -1,0 +1,23 @@
+--- a/mz_zip_rw.c
++++ b/mz_zip_rw.c
+@@ -1674,8 +1674,10 @@
+ 
+     if (writer->zip_cd)
+         file_info.flag |= MZ_ZIP_FLAG_MASK_LOCAL_INFO;
+-    if (writer->aes)
++    if (writer->aes) {
+         file_info.aes_version = MZ_AES_VERSION;
++        file_info.aes_strength = writer->aes;
++    }
+ 
+     mz_os_get_file_date(path, &file_info.modified_date, &file_info.accessed_date, &file_info.creation_date);
+ 
+@@ -2001,7 +2003,7 @@
+     mz_zip_writer *writer = (mz_zip_writer *)calloc(1, sizeof(mz_zip_writer));
+     if (writer) {
+ #if defined(HAVE_WZAES)
+-        writer->aes = 1;
++        writer->aes = MZ_AES_STRENGTH_256;
+ #endif
+ #if defined(HAVE_ZLIB) || defined(HAVE_LIBCOMP)
+         writer->compress_method = MZ_COMPRESS_METHOD_DEFLATE;

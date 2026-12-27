@@ -1445,5 +1445,29 @@ public class ZipDataProviderTest inherits QUnit::Test {
                 "replace dp result: remove.txt gone");
             zip.close();
         }
+
+        # an encrypted entry
+        {
+            {
+                ZipFile zip(zipPath, "w");
+                zip.addText("secret.txt", "old", NOTHING, <ZipAddOptions>{
+                    "password": "invented",
+                    "encryption_method": ZIP_EM_AES_256,
+                });
+                zip.close();
+            }
+            AbstractDataProvider dp = factory.getChildProviderEx("archive").getChildProviderEx("replace");
+            hash<auto> request = {
+                "archive_path": zipPath,
+                "replacements": {"secret.txt": binary("new")},
+            };
+            assertThrows("ZIP-PASSWORD-ERROR", \dp.doRequest(), request, "replace dp: no password");
+            dp.doRequest(request + {"password": "invented"});
+            ZipFile zip(zipPath, "r");
+            assertEq(ZIP_EM_AES_256, zip.getEntry("secret.txt").encryption_method, "replace dp: encryption");
+            zip.setPassword("invented");
+            assertEq("new", zip.readText("secret.txt"), "replace dp: encrypted content");
+            zip.close();
+        }
     }
 }

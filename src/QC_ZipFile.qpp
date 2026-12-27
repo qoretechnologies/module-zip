@@ -108,6 +108,8 @@ hashdecl Qore::Zip::ZipEntryInfo {
     date modified;
 
     //! The CRC-32 checksum of the uncompressed data
+    /** AES entries of version 2, the version that this module writes, have an authentication code instead, and 0 here
+    */
     int crc32;
 
     //! The compression method used (one of @ref zip_compression_methods)
@@ -671,11 +673,17 @@ nothing ZipFile::addPath(string path, *string root_path, *hash<ZipAddOptions> op
     @param replacements hash mapping entry names to replacement binary data (or hashes with
         a \c "data" key containing binary data)
     @param delete_names list of entry names to remove
+    @param password the password of the encrypted entries that are replaced; the new content is encrypted with it, with
+        the encryption method of the entry; it is not needed for entries that are copied or deleted. For an entry
+        without content that has the traditional encryption, one of 256 wrong passwords is accepted, and the new
+        content is encrypted with it: the format has only one byte to check there
 
     @return a hash with \c success (bool), \c replaced_count, \c deleted_count, and
         \c copied_count fields
 
     @throw ZIP-ERROR error processing the archive; it stays as it is then
+    @throw ZIP-PASSWORD-ERROR an entry that is replaced is encrypted, and there is no password, or it is wrong, or the
+        content of the entry is damaged; the archive stays as it is then
 
     @par Example:
     @code{.py}
@@ -686,13 +694,17 @@ ZipFile::replaceEntries("archive.zip",
     @endcode
 */
 static hash<auto> ZipFile::replaceEntries(string archive_path, *hash<auto> replacements,
-    *list<string> delete_names) [dom=FILESYSTEM;flags=NAMED_ARGS] {
-    return QoreZipFile::replaceEntries(archive_path->c_str(), replacements, delete_names, xsink);
+    *list<string> delete_names, *string password) [dom=FILESYSTEM;flags=NAMED_ARGS] {
+    return QoreZipFile::replaceEntries(archive_path->c_str(), replacements, delete_names,
+        password ? password->c_str() : nullptr, xsink);
 }
 
 //! Compares two ZIP archives and returns the differences
-/** Compares entries by name and CRC32 checksum to detect added, deleted, modified,
+/** Compares entries by name, size and CRC32 checksum to detect added, deleted, modified,
     and unchanged entries without extracting any data.
+
+    AES entries of version 2 have no checksum: they are unchanged if their stored data is the same, for example if the
+    entry was copied. An entry that was encrypted again is reported as modified, also if its content is the same.
 
     @param archive1 path to the first archive (base)
     @param archive2 path to the second archive (target)
@@ -745,9 +757,9 @@ ZipFile::recompress("secrets.zip", ZIP_CM_DEFLATE, 6, "secret", ZIP_EM_TRAD_PKWA
 static hash<auto> ZipFile::recompress(string archive_path, int compression_method,
     *int compression_level, *string password, *int encryption_method) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     return QoreZipFile::recompress(archive_path->c_str(), (int16_t)compression_method,
-        compression_level ? (int16_t)compression_level : MZ_COMPRESS_LEVEL_DEFAULT,
+        get_param_value(args, 2).isNothing() ? MZ_COMPRESS_LEVEL_DEFAULT : (int16_t)compression_level,
         password ? password->c_str() : nullptr,
-        encryption_method ? (int)encryption_method : -1,
+        get_param_value(args, 4).isNothing() ? -1 : (int)encryption_method,
         xsink);
 }
 

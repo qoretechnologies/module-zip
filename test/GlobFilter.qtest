@@ -58,6 +58,7 @@ public class GlobFilterTest inherits QUnit::Test {
         addTestCase("filter_entries include/exclude globs and explicit regexes", \testFilterEntries());
         addTestCase("DataProvider actions whole-name glob and explicit regex filtering", \testDataProviderActions());
         addTestCase("qzip CLI include/exclude globs and explicit regexes", \testQzipCli());
+        addTestCase("qzip replace with a password", \testQzipReplace());
 
         set_return_value(main());
     }
@@ -68,6 +69,42 @@ public class GlobFilterTest inherits QUnit::Test {
 
     globalTearDown() {
         delete tmpDir;
+    }
+
+    testQzipReplace() {
+        if (!qzipPath || !is_file(qzipPath)) {
+            testSkip("qzip CLI script not found in checkout or system bin");
+        }
+        string path = tmpDir.path + "/replace.zip";
+        string file = tmpDir.path + "/new.txt";
+        {
+            ZipFile zip(path, "w");
+            zip.addText("a.txt", "old", NOTHING,
+                <ZipAddOptions>{"password": "invented", "encryption_method": ZIP_EM_AES_256});
+            zip.close();
+            File f();
+            f.open2(file, O_CREAT | O_TRUNC | O_WRONLY);
+            f.write("new");
+        }
+        code replace_entry = int sub (*string password) {
+            list<string> args = (qoreBin, "-b", qzipPath, "replace", "--no-color")
+                + (password ? ("-p", password) : ()) + (path, "a.txt=" + file);
+            int rc;
+            backquote((map shQuote($1), args).join(" ") + " 2>&1", \rc);
+            return rc;
+        };
+        code content = string sub () {
+            ZipFile zip(path);
+            assertEq(ZIP_EM_AES_256, zip.getEntry("a.txt").encryption_method);
+            zip.setPassword("invented");
+            return zip.readText("a.txt");
+        };
+        foreach *string password in ((NOTHING, "wrong")) {
+            assertNeq(0, replace_entry(password), "refused");
+            assertEq("old", content(), "the archive stays");
+        }
+        assertEq(0, replace_entry("invented"));
+        assertEq("new", content());
     }
 
     private static string shQuote(string s) {
