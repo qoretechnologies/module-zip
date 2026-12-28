@@ -27,9 +27,10 @@
 #include "ZipInputStream.h"
 #include "QoreZipFile.h"
 
-ZipInputStream::ZipInputStream(QoreZipFile* p, const std::string& name, ExceptionSink* xsink)
-    : parent(p), entry(p->reader, !p->password.empty(), &p->reader_user), entry_name(name), entry_open(false),
-      eof(false), peek_byte(-2) {
+ZipInputStream::ZipInputStream(QoreZipFile* p, const std::string& name, const ZipCounter& counter,
+                               ExceptionSink* xsink)
+    : parent(p), entry(p->reader, !p->password.empty(), &p->reader_user), entry_name(name), counter(counter),
+      entry_open(false), eof(false), peek_byte(-2) {
     // The archive must outlive the stream, also if the ZipFile object is destroyed first
     parent->ref();
     mz_zip_file* info = nullptr;
@@ -98,7 +99,22 @@ int32_t ZipInputStream::readEntry(void* ptr, int64 limit, ExceptionSink* xsink) 
         raiseNotOpen(xsink);
         return -1;
     }
-    int32_t rc = entry.read(ptr, static_cast<int32_t>(std::min<int64>(limit, INT32_MAX)));
+    // in parts, so that a long read can be stopped
+    int32_t size = static_cast<int32_t>(std::min<int64>(limit, INT32_MAX));
+    int32_t rc = 0;
+    do {
+        int32_t part = entry.read(static_cast<char*>(ptr) + rc, std::min<int32_t>(size - rc, 1024 * 1024));
+        if (part <= 0) {
+            rc = part < 0 ? part : rc;
+            break;
+        }
+        if (counter.addBytes(part, entry_name.c_str(), xsink)) {
+            entry_open = false;
+            finish();
+            return -1;
+        }
+        rc += part;
+    } while (rc < size && !entry.complete());
     if (rc > 0 && entry.complete()) {
         // at the end or longer than it should be
         char c;

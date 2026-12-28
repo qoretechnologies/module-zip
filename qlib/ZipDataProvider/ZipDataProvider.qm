@@ -28,12 +28,12 @@
 %requires FileLocationHandler >= 3.12
 %requires Mime
 %requires Util >= 3.2
-%requires zip
+%requires zip >= 1.3
 
 %modern
 
 module ZipDataProvider {
-    version = "1.0";
+    version = "1.1";
     desc = "user module providing a data provider API for ZIP archives";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-zip";
@@ -318,6 +318,15 @@ module ZipDataProvider {
     Requests that give the archive or the entries as data and
     return the result as data work for restricted callers.
 
+    @section zipdp_limits Limits
+
+    A provider has limits for what one request can read from an archive; a request that reaches one ends with
+    \c ZIP-LIMIT-ERROR (see the documentation of the \c zip module). They are options of the provider, not of the
+    requests: \c max_entries, \c max_entry_size, \c max_memory_size, \c max_total_size and \c max_ratio; see
+    @ref ZipDataProvider::ZipDataProviderBase::ConstructorOptions "ConstructorOptions". Code that is restricted from
+    the \c PROCESS_CONTROL functional domain or governed by a sandbox cannot create a provider with higher limits than
+    the defaults, but it can use one that it gets.
+
     @section zipdp_factory Factory Name
 
     Factory string for DataProvider::getFactoryEx(): "zip"
@@ -342,6 +351,11 @@ module ZipDataProvider {
 */
 
 /** @page zipdataproviderreleasenotes ZipDataProvider Release Notes
+
+    @section zipdataproviderv11 ZipDataProvider Module Version 1.1
+    - all providers have limits for what a request can read from an archive, which can be set with options when the
+      provider is created; see @ref zipdp_limits
+    - \c data/decompress reads the archive once for all entries
 
     @section zipdataproviderv10 ZipDataProvider Module Version 1.0
     - initial release

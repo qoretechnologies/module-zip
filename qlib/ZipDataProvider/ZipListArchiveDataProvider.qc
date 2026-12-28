@@ -25,13 +25,14 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! List archive data provider
-public class ZipListArchiveDataProvider inherits AbstractDataProvider {
+public class ZipListArchiveDataProvider inherits ZipDataProviderBase {
     public {
         #! Provider info
         const ProviderInfo = <DataProviderInfo>{
             "name": "list",
             "desc": "List contents of a ZIP archive",
             "type": "ZipListArchiveDataProvider",
+            "constructor_options": ZipDataProviderBase::ConstructorOptions,
             "supports_request": True,
         };
 
@@ -42,12 +43,11 @@ public class ZipListArchiveDataProvider inherits AbstractDataProvider {
         static ZipListArchiveResponseDataType ResponseType();
     }
 
-    private {
-        *hash<auto> opts;
+    constructor(*hash<auto> opts) : ZipDataProviderBase(opts) {
     }
 
-    constructor(*hash<auto> opts) {
-        self.opts = opts;
+    #! Creates the object with the given limits
+    constructor(ZipLimits limits) : ZipDataProviderBase(limits) {
     }
 
     string getName() {
@@ -79,14 +79,8 @@ public class ZipListArchiveDataProvider inherits AbstractDataProvider {
             archive_data = FileLocationHandler::getBinaryFileFromLocation(request.location);
         }
 
-        ZipFile zip;
-        if (request.input_path) {
-            zip = new ZipFile(request.input_path, "r", request.recover);
-        } else if (archive_data) {
-            zip = new ZipFile(archive_data, request.recover);
-        } else {
-            throw "ZIP-ERROR", "one of 'input_path', 'data', or 'location' must be provided";
-        }
+        ZipFile zip = openArchive("r", request.input_path, archive_data, request.recover,
+            "one of 'input_path', 'data', or 'location' must be provided");
 
         list<hash<ZipEntryInfo>> entries = zip.entries();
         zip.close();

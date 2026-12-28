@@ -25,13 +25,17 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! Add files data provider
-public class ZipAddFilesDataProvider inherits AbstractDataProvider {
+/** The files are added one after the other. If one of them cannot be added, the action raises an exception; the archive
+    then has the files before that one, and nothing of that one
+*/
+public class ZipAddFilesDataProvider inherits ZipDataProviderBase {
     public {
         #! Provider info
         const ProviderInfo = <DataProviderInfo>{
             "name": "add",
             "desc": "Add files to an existing ZIP archive",
             "type": "ZipAddFilesDataProvider",
+            "constructor_options": ZipDataProviderBase::ConstructorOptions,
             "supports_request": True,
         };
 
@@ -42,12 +46,11 @@ public class ZipAddFilesDataProvider inherits AbstractDataProvider {
         static ZipAddFilesResponseDataType ResponseType();
     }
 
-    private {
-        *hash<auto> opts;
+    constructor(*hash<auto> opts) : ZipDataProviderBase(opts) {
     }
 
-    constructor(*hash<auto> opts) {
-        self.opts = opts;
+    #! Creates the object with the given limits
+    constructor(ZipLimits limits) : ZipDataProviderBase(limits) {
     }
 
     string getName() {
@@ -75,7 +78,7 @@ public class ZipAddFilesDataProvider inherits AbstractDataProvider {
         @debug(log(LoggerLevel::DEBUG, "doRequestImpl: adding %d entries to %y", request.entries.size(),
             request.archive_path));
 
-        ZipFile zip(request.archive_path, "a");
+        ZipFile zip = openArchive("a", request.archive_path);
 
         int entries_added = 0;
         foreach hash<auto> entry in (request.entries) {

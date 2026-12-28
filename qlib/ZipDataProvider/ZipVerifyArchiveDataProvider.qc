@@ -25,13 +25,14 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! Verify archive data provider
-public class ZipVerifyArchiveDataProvider inherits AbstractDataProvider {
+public class ZipVerifyArchiveDataProvider inherits ZipDataProviderBase {
     public {
         #! Provider info
         const ProviderInfo = <DataProviderInfo>{
             "name": "verify",
             "desc": "Verify the integrity of a ZIP archive by checking CRC checksums",
             "type": "ZipVerifyArchiveDataProvider",
+            "constructor_options": ZipDataProviderBase::ConstructorOptions,
             "supports_request": True,
         };
 
@@ -42,12 +43,11 @@ public class ZipVerifyArchiveDataProvider inherits AbstractDataProvider {
         static ZipVerifyArchiveResponseDataType ResponseType();
     }
 
-    private {
-        *hash<auto> opts;
+    constructor(*hash<auto> opts) : ZipDataProviderBase(opts) {
     }
 
-    constructor(*hash<auto> opts) {
-        self.opts = opts;
+    #! Creates the object with the given limits
+    constructor(ZipLimits limits) : ZipDataProviderBase(limits) {
     }
 
     string getName() {
@@ -79,14 +79,8 @@ public class ZipVerifyArchiveDataProvider inherits AbstractDataProvider {
             archive_data = FileLocationHandler::getBinaryFileFromLocation(request.location);
         }
 
-        ZipFile zip;
-        if (request.input_path) {
-            zip = new ZipFile(request.input_path, "r", request.recover);
-        } else if (archive_data) {
-            zip = new ZipFile(archive_data, request.recover);
-        } else {
-            throw "ZIP-ERROR", "one of 'input_path', 'data', or 'location' must be provided";
-        }
+        ZipFile zip = openArchive("r", request.input_path, archive_data, request.recover,
+            "one of 'input_path', 'data', or 'location' must be provided");
 
         hash<ZipExtractOptions> verify_opts();
         if (request.password) {

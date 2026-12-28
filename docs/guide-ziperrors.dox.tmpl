@@ -6,7 +6,8 @@
 
     ZIP operations throw exceptions of type \c "ZIP-ERROR" for generic failures,
     \c "ZIP-PASSWORD-ERROR" when an encrypted entry needs a password or a supplied password is
-    wrong, and \c "ZIP-SECURITY-ERROR" for path-traversal attempts or unsafe symlink targets.
+    wrong, \c "ZIP-LIMIT-ERROR" when a call reaches a limit (see @ref ziplimits), and \c "ZIP-SECURITY-ERROR" for
+    path-traversal attempts or unsafe symlink targets.
     Names, places and link targets are checked for all entries before the first one is written, so no file or
     directory is made when an archive is refused.
 

@@ -25,13 +25,14 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! Create archive data provider
-public class ZipCreateArchiveDataProvider inherits AbstractDataProvider {
+public class ZipCreateArchiveDataProvider inherits ZipDataProviderBase {
     public {
         #! Provider info
         const ProviderInfo = <DataProviderInfo>{
             "name": "create",
             "desc": "Create a new ZIP archive",
             "type": "ZipCreateArchiveDataProvider",
+            "constructor_options": ZipDataProviderBase::ConstructorOptions,
             "supports_request": True,
         };
 
@@ -42,12 +43,11 @@ public class ZipCreateArchiveDataProvider inherits AbstractDataProvider {
         static ZipCreateArchiveResponseDataType ResponseType();
     }
 
-    private {
-        *hash<auto> opts;
+    constructor(*hash<auto> opts) : ZipDataProviderBase(opts) {
     }
 
-    constructor(*hash<auto> opts) {
-        self.opts = opts;
+    #! Creates the object with the given limits
+    constructor(ZipLimits limits) : ZipDataProviderBase(limits) {
     }
 
     string getName() {
@@ -75,12 +75,7 @@ public class ZipCreateArchiveDataProvider inherits AbstractDataProvider {
         zip_check_caller_entry_paths("entries", request.entries);
         @debug(log(LoggerLevel::DEBUG, "doRequestImpl: creating archive with %d entries", request.entries.size()));
 
-        ZipFile zip;
-        if (request.output_path) {
-            zip = new ZipFile(request.output_path, "w");
-        } else {
-            zip = new ZipFile();
-        }
+        ZipFile zip = openArchive("w", request.output_path);
 
         if (request.comment) {
             zip.setComment(request.comment);

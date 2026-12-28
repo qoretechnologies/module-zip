@@ -1,0 +1,102 @@
+/* -*- mode: c++; indent-tabs-mode: nil -*- */
+/** @file QC_ZipLimits.qpp ZipLimits class definition */
+/*
+    Qore zip module
+
+    Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+#include "ZipLimits.h"
+
+//! Limits for what one call can read from an archive
+/** An archive can be much smaller than its content, and several entries can use the same data. So each call that
+reads
+    archives counts what it reads, and ends with \c ZIP-LIMIT-ERROR when a limit is reached; see @ref ziplimits.
+
+    Each value must be at least 1.
+
+    @since %zip 1.3
+*/
+hashdecl Qore::Zip::ZipLimitOptions {
+    //! The number of entries in an archive, and of the directories made for their paths; default: 250000
+    *int max_entries;
+
+    //! The size in bytes of the content of one entry that is returned in memory; default: 1 GiB
+    *int max_entry_size;
+
+    //! The memory in bytes that a call uses for what it returns or must know of all entries; default: 1 GiB
+    /** This is the content that it returns, and the names and other information of the entries.
+    */
+    *int max_memory_size;
+
+    //! The number of bytes that a call unpacks or copies in all; default: 64 GiB
+    *int max_total_size;
+
+    //! How many times larger than the whole archive the data that a call unpacks can be; default: 200
+    /** This is only compared when a call has unpacked more than 8 GiB, as small archives of text or of empty data can
+        have a high ratio.
+
+        @note The image of a disk that is nearly empty can have a ratio of 1000 and more, so a higher value is needed
+        for one that is larger than 8 GiB.
+    */
+    *int max_ratio;
+}
+
+//! The ZipLimits class has the limits for what one call can read from an archive
+/** An object of this class is given to the constructor of a @ref Qore::Zip::ZipFile "ZipFile", to
+    @ref Qore::Zip::ZipFile::setLimits() "ZipFile::setLimits()" or to a static method of that class.
+
+    Limits above the defaults can only be set by code that is not restricted: the object can be made by the host and
+    given to other code then. The object does not change after it was made.
+
+    @par Example:
+    @code{.py}
+ZipLimits limits(<ZipLimitOptions>{"max_entry_size": 4 * 1024 * 1024 * 1024, "max_memory_size": 4 * 1024 * 1024 * 1024});
+ZipFile zip("archive.zip", "r", False, limits);
+binary data = zip.read("large_file.bin");
+    @endcode
+
+    @since %zip 1.3
+*/
+qclass ZipLimits [arg=QoreZipLimits* zl; ns=Qore::Zip; flags=final];
+
+//! Creates the object with the given limits
+/** @param options the limits; the default is used for each one that is not given
+
+    @throw ZIP-ERROR a limit is less than 1
+    @throw PERMISSION-DENIED a limit is higher than the default, and the calling code, also the code that a
+    host-created object was lent to, is restricted from the \c PROCESS_CONTROL functional domain, or a sandbox governs
+    it
+*/
+ZipLimits::constructor(*hash<ZipLimitOptions> options) [flags=NAMED_ARGS] {
+    ZipLimitValues values;
+    if (values.set(options, xsink) || values.checkRaised(ZipLimitValues(), xsink)) {
+        return;
+    }
+    self->setPrivate(CID_ZIPLIMITS, new QoreZipLimits(values));
+}
+
+//! Returns all limits
+/** @return the limits, also those that were not given to the constructor
+*/
+hash<ZipLimitOptions> ZipLimits::get() [flags=CONSTANT] {
+    return zl->values.get(xsink);
+}

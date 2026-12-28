@@ -1,0 +1,583 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*
+    Qore zip module: tests of ZipFile::addPath()
+    Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%prepend-module-path "${SCRIPT_DIR}"
+
+%requires QUnit
+%requires Util
+%requires zip
+%requires DataProvider
+%requires ZipDataProvider
+
+%exec-class ZipAddPathTest
+
+public class ZipAddPathTest inherits QUnit::Test {
+    private {
+        string root;
+        int count = 0;
+
+        #! the longest path that the system allows, with the NUL at its end
+        const PathMax = PlatformOS == "Darwin" ? 1024 : 4096;
+    }
+
+    constructor() : Test("zip add path", "1.0") {
+        root = normalize_dir(tmp_location()) + "/zip_add_path_" + getpid();
+
+        addTestCase("what is added", \contentTest());
+        addTestCase("patterns", \patternTest());
+        addTestCase("links", \linkTest());
+        addTestCase("other objects", \otherTest());
+        addTestCase("the policy", \policyTest());
+        addTestCase("a link that changes", \changingLinkTest());
+        addTestCase("a slash at the end", \slashTest());
+        addTestCase("a path that is too long", \tooLongTest());
+        addTestCase("a cancelled thread", \cancelledTest());
+        addTestCase("long paths", \longTest());
+        addTestCase("deep directories", \deepTest());
+        addTestCase("limits", \limitsTest());
+        addTestCase("a long set in a pattern", \longSetTest());
+        addTestCase("cancelled calls", \cancelTest());
+
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        mkdir(root);
+    }
+
+    globalTearDown() {
+        remove_tree(root);
+    }
+
+    #! removes a directory without following links; the directories can be too deep for a recursive call
+    private static remove_tree(string path) {
+        list<string> dirs = (path,);
+        for (int i = 0; i < dirs.size(); ++i) {
+            Dir d();
+            d.chdir(dirs[i]);
+            foreach string name in (d.list()) {
+                string p = dirs[i] + "/" + name;
+                if (!is_link(p) && is_dir(p)) {
+                    push dirs, p;
+                } else {
+                    unlink(p);
+                }
+            }
+        }
+        map rmdir($1), reverse(dirs);
+    }
+
+    private static writeData(string path, data d) {
+        File f();
+        f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(d);
+        f.close();
+    }
+
+    private string newDir() {
+        string rv = root + "/" + ++count;
+        mkdir(rv);
+        return rv;
+    }
+
+    #! makes a tree with three directories and three files
+    private string newTree() {
+        string rv = newDir();
+        mkdir(rv + "/a");
+        mkdir(rv + "/a/b");
+        writeData(rv + "/f", "file f");
+        writeData(rv + "/a/g", strmul("g", 100000));
+        writeData(rv + "/a/b/empty", "");
+        return rv;
+    }
+
+    #! returns the names of the entries that addPath() makes, without the directory
+    private static list<string> added(string path, string base) {
+        ZipFile zip();
+        zip.addPath(path);
+        return names(zip, base);
+    }
+
+    private static list<string> names(ZipFile zip, string base) {
+        string prefix = base.substr(1);
+        return sort(map $1.name.startsWith(prefix) ? $1.name.substr(prefix.size()) : "?" + $1.name,
+            (new ZipFile(zip.toData())).entries());
+    }
+
+    private static hash<ZipLimitOptions> limit(string name, int value) {
+        return cast<hash<ZipLimitOptions>>({name: value});
+    }
+
+    #! returns an archive with one file
+    private static binary smallArchive() {
+        ZipFile zip();
+        zip.add("first", binary("x"));
+        return zip.toData();
+    }
+
+    contentTest() {
+        string dir = newTree();
+        chmod(dir + "/f", 0640);
+        chmod(dir + "/a", 0750);
+        list<string> all = ("/", "/a/", "/a/b/", "/a/b/empty", "/a/g", "/f");
+        assertEq(all, added(dir, dir));
+        assertEq(all, added(dir + "/", dir));
+        assertEq(("/a/", "/a/b/", "/a/b/empty", "/a/g"), added(dir + "/a", dir));
+        assertEq(("/f",), added(dir + "/f", dir));
+
+        foreach *hash<ZipAddOptions> opts in ((
+            NOTHING,
+            <ZipAddOptions>{"compression_method": ZIP_CM_STORE},
+            <ZipAddOptions>{"password": "pw"},
+            <ZipAddOptions>{"password": "pw", "encryption_method": ZIP_EM_AES_128},
+        )) {
+            ZipFile zip();
+            zip.addPath(dir, NOTHING, opts);
+            zip = new ZipFile(zip.toData());
+            string base = dir.substr(1);
+            # each directory comes before what it contains
+            hash<string, bool> seen;
+            foreach hash<ZipEntryInfo> info in (zip.entries()) {
+                string parent = dirname(info.name.endsWith("/") ? info.name.substr(0, -1) : info.name) + "/";
+                assertTrue(info.name == base + "/" || seen{parent}, info.name);
+                seen{info.name} = True;
+                assertEq(info.name.endsWith("/"), info.is_directory, info.name);
+                assertEq(hstat("/" + info.name).mode & 0777, info.permissions, info.name);
+                assertEq(opts.password.val() && !info.is_directory, info.is_encrypted, info.name);
+            }
+            if (opts.password) {
+                assertEq(opts.encryption_method ?? ZIP_EM_TRAD_PKWARE, zip.getEntry(base + "/a/g").encryption_method);
+            } else {
+                assertEq(opts ? ZIP_CM_STORE : ZIP_CM_DEFLATE, zip.getEntry(base + "/a/g").compression_method);
+            }
+            if (opts.password) {
+                zip.setPassword(opts.password);
+            }
+            assertEq("file f", zip.read(base + "/f").toString());
+            assertEq(strmul("g", 100000), zip.read(base + "/a/g").toString());
+            assertEq(0, zip.read(base + "/a/b/empty").size());
+        }
+        assertThrows("ZIP-ERROR", "failed to add path", sub () { added(dir + "/none", dir); });
+        # nothing is added if something cannot be read
+        if (getuid()) {
+            chmod(dir + "/a/b", 0);
+            on_exit chmod(dir + "/a/b", 0755);
+            ZipFile zip();
+            assertThrows("ZIP-ERROR", dir + "/a/b/", sub () { zip.addPath(dir); });
+            assertEq((), (new ZipFile(zip.toData())).entries());
+        }
+    }
+
+    patternTest() {
+        string dir = newTree();
+        writeData(dir + "/F2", "file F2");
+        writeData(dir + "/a/f3", "file f3");
+        assertEq(("/f",), added(dir + "/f*", dir));
+        assertEq(("/F2", "/f"), added(dir + "/[fF]*", dir));
+        assertEq(("/F2",), added(dir + "/*?2", dir));
+        assertEq(("/F2",), added(dir + "/*[!a-f]", dir));
+        assertEq((), added(dir + "/*f2", dir));
+        assertEq(("/a/", "/a/b/", "/a/b/empty", "/a/f3", "/a/g"), added(dir + "/a*", dir));
+        assertEq((), added(dir + "/x*", dir));
+        assertThrows("ZIP-ERROR", sub () { added(dir + "/x/f*", dir); });
+        # a file of this name
+        writeData(dir + "/f*", "star");
+        assertEq(("/f*",), added(dir + "/f*", dir));
+        # without a directory
+        string old = getcwd();
+        chdir(dir);
+        on_exit chdir(old);
+        ZipFile zip();
+        zip.addPath("a*");
+        assertEq(("a/", "a/b/", "a/b/empty", "a/f3", "a/g"), sort(map $1.name, (new ZipFile(zip.toData())).entries()));
+    }
+
+    linkTest() {
+        string outside = newTree();
+        string dir = newTree();
+        list<string> all = added(dir, dir);
+        symlink(outside + "/f", dir + "/file");
+        symlink(outside, dir + "/directory");
+        symlink("..", dir + "/a/up");
+        symlink("/none", dir + "/dangling");
+        symlink("f", dir + "/inside");
+        assertEq(all, added(dir, dir));
+        # also if it is the path itself, or matches a pattern
+        assertEq((), added(dir + "/file", dir));
+        assertEq((), added(dir + "/directory", dir));
+        assertEq((), added(dir + "/d*", dir));
+    }
+
+    otherTest() {
+        string dir = newTree();
+        assertEq(0, system("mkfifo " + dir + "/a/pipe"));
+        ZipFile zip();
+        assertThrows("ZIP-ERROR", "is not a file or directory", sub () { zip.addPath(dir); });
+        assertThrows("ZIP-ERROR", "is not a file or directory", sub () { zip.addPath(dir + "/a/pipe"); });
+        assertThrows("ZIP-ERROR", "is not a file or directory", sub () { zip.addPath("/dev/null"); });
+        assertEq((), (new ZipFile(zip.toData())).entries());
+    }
+
+    policyTest() {
+        string dir = newTree();
+        string outside = newTree();
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(False);
+        sm.addFilesystemAllowedPath(dir, QSEC_READ);
+        sm.addFilesystemDeniedPath(dir + "/a/b");
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        # returns the names of the entries, or the error; the archive must be empty after an error
+        code<auto(string, *ZipLimits)> add = auto sub (string path, *ZipLimits limits) {
+            return SandboxManager::callGoverned(auto sub () {
+                ZipFile zip();
+                if (limits) {
+                    zip.setLimits(limits);
+                }
+                try {
+                    zip.addPath(path);
+                } catch (hash<ExceptionInfo> ex) {
+                    return ((new ZipFile(zip.toData())).count(), ex.err);
+                }
+                return names(zip, dir);
+            }, p);
+        };
+        assertEq((0, "FILESYSTEM-ACCESS-DENIED"), add(dir));
+        assertEq((0, "FILESYSTEM-ACCESS-DENIED"), add(dir + "/a"));
+        assertEq((0, "FILESYSTEM-ACCESS-DENIED"), add(dir + "/a*"));
+        assertEq((0, "FILESYSTEM-ACCESS-DENIED"), add(dir + "/a/b"));
+        assertEq((0, "FILESYSTEM-ACCESS-DENIED"), add(dir + "/a/b/empty"));
+        assertEq((0, "FILESYSTEM-ACCESS-DENIED"), add(outside));
+        assertEq((0, "FILESYSTEM-ACCESS-DENIED"), add(outside + "/f*"));
+        assertEq((0, "FILESYSTEM-ACCESS-DENIED"), add(outside + "/none"));
+        # a file that is allowed in a directory that is not: the directory is read for a pattern
+        string part = outside + "/part";
+        mkdir(part);
+        writeData(part + "/f", "f");
+        sm.addFilesystemAllowedPath(part + "/f", QSEC_READ);
+        assertEq((0, "FILESYSTEM-ACCESS-DENIED"), add(part + "/f*"));
+        assertEq(("?" + part.substr(1) + "/f",), add(part + "/f"));
+        assertEq(("/f",), add(dir + "/f"));
+        assertEq(("/a/g",), add(dir + "/a/g"));
+        # a single file that is denied
+        remove_tree(dir + "/a/b");
+        assertEq(("/", "/a/", "/a/g", "/f"), add(dir));
+        writeData(dir + "/a/b", "file b");
+        assertEq((0, "FILESYSTEM-ACCESS-DENIED"), add(dir));
+        unlink(dir + "/a/b");
+        # nothing of a directory that is denied is looked at
+        mkdir(dir + "/a/b");
+        map writeData(dir + "/a/b/" + $1, "x"), xrange(0, 20);
+        assertEq((0, "FILESYSTEM-ACCESS-DENIED"), add(dir, new ZipLimits(<ZipLimitOptions>{"max_entries": 10})));
+        remove_tree(dir + "/a/b");
+        # links are left out, wherever they lead
+        symlink(outside, dir + "/a/out");
+        symlink(outside + "/f", dir + "/out");
+        assertEq(("/", "/a/", "/a/g", "/f"), add(dir));
+
+        # the action
+        AbstractDataProvider prov = SandboxManager::callGoverned(AbstractDataProvider sub () {
+            return (new ZipDataProvider()).getChildProviderEx("archive").getChildProviderEx("add-path");
+        }, p);
+        string archives = newDir();
+        sm.addFilesystemAllowedPath(archives, QSEC_ALL);
+        hash<auto> req = {"source_path": dir, "archive_path": archives + "/a.zip"};
+        writeData(archives + "/a.zip", smallArchive());
+        prov.doRequest(req);
+        assertEq(5, (new ZipFile(req.archive_path)).count());
+        writeData(dir + "/a/b", "file b");
+        writeData(archives + "/a.zip", smallArchive());
+        assertThrows("FILESYSTEM-ACCESS-DENIED", sub () { prov.doRequest(req); });
+        assertEq(1, (new ZipFile(req.archive_path)).count());
+    }
+
+    changingLinkTest() {
+        # a link on the way to the path changes meanwhile: nothing of the other directory is seen
+        string dir = newDir();
+        string outside = newDir();
+        mkdir(dir + "/in");
+        mkdir(dir + "/in/d");
+        writeData(dir + "/in/d/f", "file");
+        mkdir(outside + "/d");
+        writeData(outside + "/d/f", "outside");
+        writeData(outside + "/d/secret", "outside");
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(False);
+        sm.addFilesystemAllowedPath(dir, QSEC_READ);
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        symlink("in", dir + "/link");
+        Counter done(1);
+        bool stop = False;
+        background sub () {
+            on_exit done.dec();
+            while (!stop) {
+                foreach string target in (outside, "in") {
+                    symlink(target, dir + "/next");
+                    rename(dir + "/next", dir + "/link");
+                }
+            }
+        }();
+        on_exit stop = True;
+        hash<string, int> seen;
+        foreach string path in ("/link/d/f", "/link/d", "/link/d/*", "/link/*") {
+            int wrong = 0;
+            # it takes some thousand calls until the link changes at the right places
+            SandboxManager::callGoverned(sub () {
+                for (int i = 0; i < 30000; ++i) {
+                    ZipFile zip();
+                    try {
+                        zip.addPath(dir + path);
+                        ++seen.ok;
+                    } catch (hash<ExceptionInfo> ex) {
+                        ++seen{ex.err};
+                        # no error names what is there
+                        if (ex.desc =~ /secret/ || ex.desc.find(outside) != -1) {
+                            ++wrong;
+                        }
+                        continue;
+                    }
+                    zip = new ZipFile(zip.toData());
+                    if (exists (map True, zip.entries(), $1.name =~ /secret/
+                        || (!$1.is_directory && zip.readText($1.name) != "file"))[0]) {
+                        ++wrong;
+                    }
+                }
+            }, p);
+            assertEq(0, wrong, path);
+        }
+        stop = True;
+        done.waitForZero();
+        assertGt(0, seen.ok, sprintf("%y", seen));
+        assertGt(0, seen."FILESYSTEM-ACCESS-DENIED", sprintf("%y", seen));
+        assertEq((), (select keys seen, !inlist($1, ("ok", "ZIP-ERROR", "FILESYSTEM-ACCESS-DENIED"))));
+    }
+
+    slashTest() {
+        # a slash at the end is only for directories
+        string dir = newTree();
+        ZipFile zip();
+        assertThrows("ZIP-ERROR", "not a file or directory", sub () { zip.addPath(dir + "/f/"); });
+        zip.addPath(dir + "/a/b/");
+        assertEq("/a/b/", names(zip, dir)[0]);
+    }
+
+    tooLongTest() {
+        # a path that the system does not take as one name, below a directory that it does take
+        string dir = newDir();
+        foreach string part in ("/b", "/a") {
+            string path = dir + part;
+            mkdir(path);
+            for (int i = 0; i < 15; ++i) {
+                path += "/" + strmul("d", 200);
+                mkdir(path);
+            }
+            if (part == "/a") {
+                rename(dir + "/b", path + "/b");
+            }
+        }
+        on_exit system("rm -r " + dir);
+        ZipFile zip();
+        assertThrows("ZIP-ERROR", "too long", sub () { zip.addPath(dir); });
+        assertEq(0, (new ZipFile(zip.toData())).count());
+    }
+
+    longSetTest() {
+        # looking for a character in a set is quick, however long the set is
+        string dir = newDir();
+        map writeData(dir + "/" + strmul("a", 240) + $1, "x"), xrange(10, 60);
+        string set = strmul("bd", 1500000);
+        ZipFile zip();
+        date start = now_us();
+        zip.addPath(dir + "/*[" + set + "]c");
+        zip.addPath(dir + "/*[" + set + "a]1?");
+        assertLt(20s, now_us() - start);
+        assertEq(10, (new ZipFile(zip.toData())).count());
+    }
+
+    cancelledTest() {
+        # the thread is cancelled before the call
+        string dir = newDir();
+        map writeData(dir + "/f" + $1, "x"), xrange(0, 250);
+        foreach string path in (dir, dir + "/x*") {
+            ZipFile zip();
+            Counter started(1);
+            Counter never(1);
+            Counter done(1);
+            string result = "done";
+            int tid = background sub () {
+                on_exit done.dec();
+                try {
+                    started.dec();
+                    never.waitForZero();
+                } catch (hash<ExceptionInfo> ex) {
+                    try {
+                        zip.addPath(path);
+                    } catch (hash<ExceptionInfo> ex1) {
+                        result = ex1.err;
+                    }
+                }
+            }();
+            started.waitForZero();
+            cancel_thread(tid);
+            done.waitForZero();
+            assertEq("THREAD-CANCELLED", result, path);
+            assertEq(0, (new ZipFile(zip.toData())).count());
+        }
+    }
+
+    longTest() {
+        # single directories; the relative path from the working directory is short
+        string old = getcwd();
+        on_exit chdir(old);
+        foreach int size in ((1022, 1023, 1024, PathMax - 3)) {
+            if (size > PathMax - 3) {
+                continue;
+            }
+            string dir = newDir();
+            string path = dir;
+            while (path.size() < size) {
+                int left = size - path.size() - 1;
+                # not one name of no characters at the end
+                int n = left <= 200 ? left : (left == 201 ? 199 : 200);
+                path += "/" + strmul("d", n);
+                mkdir(path);
+            }
+            assertEq(size, path.size());
+            writeData(path + "/f", "text");
+            ZipFile zip();
+            zip.addPath(dir);
+            zip = new ZipFile(zip.toData());
+            assertEq("text", zip.read((path + "/f").substr(1)).toString(), size.toString());
+            # each directory once, and the file
+            assertEq(path.substr(dir.size()).split("/").size() + 1, zip.count(), size.toString());
+        }
+    }
+
+    deepTest() {
+        # more directories below each other than the process can open files, with one behind them on each level
+        string dir = newDir();
+        string path = dir;
+        for (int i = 0; i < 300; ++i) {
+            path += "/d";
+            mkdir(path);
+            if (!(i % 50)) {
+                writeData(path + "/f", i.toString());
+            }
+        }
+        string archive = newDir() + "/a.zip";
+        string out = backquote(sprintf("ulimit -n 100 && qore %s/../bin/qzip create -C %s %s 2>&1", get_script_dir(),
+            archive, dir));
+        ZipFile zip(archive);
+        assertEq(307, zip.count(), out);
+        assertEq("250", zip.readText((dir + strmul("/d", 251) + "/f").substr(1)));
+    }
+
+    limitsTest() {
+        string dir = newTree();
+        # returns the lowest value with which the call ends normally
+        code<nothing(string, int, *string)> check = nothing sub (string name, int value, *string entry) {
+            ZipFile zip(limits(name, value));
+            zip.addPath(dir);
+            # the limits hold for toData(), too
+            zip.setLimits(new ZipLimits());
+            assertEq(6, (new ZipFile(zip.toData())).count(), name);
+            zip = new ZipFile(limits(name, value - 1));
+            try {
+                zip.addPath(dir);
+                fail(name);
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq("ZIP-LIMIT-ERROR", ex.err, ex.desc);
+                assertEq((name, value - 1), (ex.arg.limit, ex.arg.allowed), name);
+                if (entry) {
+                    assertEq(entry, ex.arg.entry, name);
+                }
+            }
+        };
+        check("max_entries", 6);
+        check("max_total_size", 100006);
+        int paths = foldl $1 + $2, (map 128 + 2 * (dir + $1).size(), ("", "/a", "/a/b", "/a/b/empty", "/a/g", "/f"));
+        # directories have a slash at the end when they are read, and their names are counted without it
+        check("max_memory_size", paths);
+        # the content of a file is not kept in memory
+        ZipFile zip(limits("max_entry_size", 1));
+        zip.addPath(dir);
+        assertEq(6, (new ZipFile(zip.toData())).count());
+        # links that are left out count, too
+        symlink("f", dir + "/link");
+        zip = new ZipFile(limits("max_entries", 6));
+        assertThrows("ZIP-LIMIT-ERROR", sub () { zip.addPath(dir); });
+        # nothing was added
+        assertEq(0, (new ZipFile(zip.toData())).count());
+        # nor was anything when the content of the second file reached the limit
+        zip = new ZipFile(limits("max_total_size", 100005));
+        assertThrows("ZIP-LIMIT-ERROR", sub () { zip.addPath(dir); });
+        assertEq(0, (new ZipFile(zip.toData())).count());
+        # names that a pattern does not match do not count
+        zip = new ZipFile(limits("max_entries", 1));
+        zip.addPath(dir + "/f*");
+        assertEq(1, (new ZipFile(zip.toData())).count());
+        # each call counts for itself
+        zip = new ZipFile(limits("max_entries", 7));
+        zip.addPath(dir);
+        zip.addPath(dir + "/a");
+        assertEq(10, (new ZipFile(zip.toData())).count());
+    }
+
+    private static ZipLimits limits(string name, int value) {
+        return new ZipLimits(limit(name, value));
+    }
+
+    cancelTest() {
+        string dir = newTree();
+        ZipFile zip();
+        Counter started(1);
+        Counter never(1);
+        Counter done(1);
+        string result = "done";
+        int tid = background sub () {
+            on_exit done.dec();
+            try {
+                started.dec();
+                never.waitForZero();
+            } catch (hash<ExceptionInfo> ex) {
+                try {
+                    zip.addPath(dir);
+                } catch (hash<ExceptionInfo> ex1) {
+                    result = ex1.err;
+                }
+            }
+        }();
+        started.waitForZero();
+        cancel_thread(tid);
+        done.waitForZero();
+        assertEq("THREAD-CANCELLED", result);
+        zip.addPath(dir);
+        assertEq(6, (new ZipFile(zip.toData())).count(), "the object can still be used");
+    }
+}

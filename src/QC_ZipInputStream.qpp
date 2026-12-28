@@ -85,6 +85,7 @@ ZipInputStream::destructor() {
     @throw ZIP-STREAM-ERROR if an error occurs while reading, the content is damaged, or another call has used the archive
     since the stream was opened
     @throw ZIP-PASSWORD-ERROR the entry is encrypted, and the password is wrong or the data is damaged
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 
     @see peek()
 */
@@ -98,6 +99,7 @@ ZipInputStream::destructor() {
     @throw ZIP-STREAM-ERROR if an error occurs while peeking, the content is damaged, or another call has used the archive
     since the stream was opened
     @throw ZIP-PASSWORD-ERROR the entry is encrypted, and the password is wrong or the data is damaged
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 
     @see read()
 */

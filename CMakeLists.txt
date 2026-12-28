@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21...3.31)
 project(qore-zip-module)
 
 set(VERSION_MAJOR 1)
-set(VERSION_MINOR 2)
+set(VERSION_MINOR 3)
 set(VERSION_PATCH 0)
 
 set(PROJECT_VERSION "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}")
@@ -89,11 +89,12 @@ file(COPY "${QORE_MINIZIP_SOURCE_DIR}/" DESTINATION "${MINIZIP_SRC_DIR}"
 # mz_strm_buf.c after 4.2.2).
 # minizip-aes-version.patch: AES entries are written in version 2, and encrypted entries without the hash field.
 # minizip-aes-strength.patch: the writer uses the given AES strength for files and directories, too.
+# minizip-directory-size.patch: the caller can limit the size of a compressed central directory.
 # minizip-writer-hash.patch: the hash of an entry that cannot be opened or written is freed. It is the part of
 # https://github.com/zlib-ng/minizip-ng/pull/1122 for this; remove the patch with a minizip-ng release that has it.
 foreach(QORE_MINIZIP_PATCH openssl-3.2-fix.patch minizip-memory-bounds.patch minizip-zstd-discovery.patch
         minizip-aes-auth.patch minizip-writer-close.patch minizip-aes-version.patch
-        minizip-aes-strength.patch minizip-writer-hash.patch)
+        minizip-aes-strength.patch minizip-directory-size.patch minizip-writer-hash.patch)
     find_program(QORE_PATCH_EXECUTABLE patch REQUIRED)
     # A failed forward dry-run can mean either already applied or incompatible.
     # Verify the reverse patch before accepting an already patched source copy.
@@ -156,6 +157,7 @@ if(zstd_FOUND AND TARGET zstd::libzstd_shared AND TARGET minizip-ng)
 endif()
 
 set(QPP_SRC
+    src/QC_ZipLimits.qpp
     src/QC_ZipFile.qpp
     src/QC_ZipEntry.qpp
     src/QC_ZipInputStream.qpp
@@ -164,6 +166,7 @@ set(QPP_SRC
 
 set(CPP_SRC
     src/zip-module.cpp
+    src/ZipLimits.cpp
     src/QoreZipFile.cpp
     src/ZipInputStream.cpp
     src/ZipOutputStream.cpp
@@ -188,6 +191,7 @@ set(QORE_DOX_TMPL_SRC
     docs/guide-zipdataprovider.dox.tmpl
     docs/guide-zipencryption.dox.tmpl
     docs/guide-ziperrors.dox.tmpl
+    docs/guide-ziplimits.dox.tmpl
     docs/guide-ziplicense.dox.tmpl
     docs/guide-zipquickstart.dox.tmpl
     docs/guide-zipreleasenotes.dox.tmpl
@@ -223,6 +227,7 @@ list(APPEND MODULE_DOX_INPUT
     ${CMAKE_CURRENT_BINARY_DIR}/guide-zipdataprovider.dox
     ${CMAKE_CURRENT_BINARY_DIR}/guide-zipencryption.dox
     ${CMAKE_CURRENT_BINARY_DIR}/guide-ziperrors.dox
+    ${CMAKE_CURRENT_BINARY_DIR}/guide-ziplimits.dox
     ${CMAKE_CURRENT_BINARY_DIR}/guide-ziplicense.dox
     ${CMAKE_CURRENT_BINARY_DIR}/guide-zipquickstart.dox
     ${CMAKE_CURRENT_BINARY_DIR}/guide-zipreleasenotes.dox

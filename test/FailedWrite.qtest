@@ -1,0 +1,707 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*  FailedWrite.qtest Copyright 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%prepend-module-path "${SCRIPT_DIR}"
+
+%requires QUnit
+%requires Util
+%requires FsUtil
+%requires zip
+%requires DataProvider
+%requires ZipDataProvider
+
+%exec-class ZipFailedWriteTest
+
+#! An archive is as it was before a call that failed, and files are added as they were when they were opened
+public class ZipFailedWriteTest inherits QUnit::Test {
+    private {
+        TmpDir tmp("zip-failed-write-");
+        int count = 0;
+
+        #! the same time and method for all entries, so that archives can be compared
+        const Store = <ZipAddOptions>{"compression_method": ZIP_CM_STORE, "modified": 2026-12-28};
+
+        #! a file whose content is shorter than its size
+        const ShortDir = "/sys/kernel/mm/transparent_hugepage";
+        const ShortFile = ShortDir + "/enabled";
+    }
+
+    constructor() : Test("zip failed write", "1.0") {
+        addTestCase("a call that fails in an entry", \failedCallTest());
+        addTestCase("an archive that is not complete", \incompleteTest());
+        addTestCase("a password", \passwordTest());
+        addTestCase("the end of an archive that is not complete", \incompleteEndTest());
+        addTestCase("a full disk", \fullTest());
+        addTestCase("a cancelled call", \cancelTest());
+        addTestCase("a cancelled call with data", \cancelDataTest());
+        addTestCase("the end of the file", \endTest());
+        addTestCase("the archive itself", \archiveItselfTest());
+        addTestCase("addFile", \addFileTest());
+        addTestCase("the policy for addFile", \policyTest());
+        addTestCase("a file that grows", \growTest());
+        addTestCase("a file that grows above a limit", \growLimitTest());
+        addTestCase("a directory that is replaced", \replacedTest());
+        addTestCase("a directory that is moved", \movedTest());
+        addTestCase("the actions", \actionTest());
+
+        set_return_value(main());
+    }
+
+    private string newDir() {
+        string rv = tmp.path + "/" + ++count;
+        mkdir(rv);
+        return rv;
+    }
+
+    private static writeData(string path, data d) {
+        File f();
+        f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(d);
+        f.close();
+    }
+
+    private static ZipLimits limits(string name, int value) {
+        return new ZipLimits(cast<hash<ZipLimitOptions>>({name: value}));
+    }
+
+    private static list<string> names(ZipFile zip) {
+        return map $1.name, zip.entries();
+    }
+
+    #! Returns True if this system has a file that ends before its size
+    private static bool hasShortFile() {
+        return is_file(ShortFile) && hstat(ShortFile).size > File::readTextFile(ShortFile).size();
+    }
+
+    failedCallTest() {
+        if (!hasShortFile()) {
+            testSkip("no file that is shorter than its size");
+        }
+        hash<string, code<nothing(ZipFile)>> calls = {
+            "addFile": nothing sub (ZipFile zip) { zip.addFile("bad", ShortFile, Store); },
+            "addFile, deflate": nothing sub (ZipFile zip) { zip.addFile("bad", ShortFile); },
+            "addFile, encrypted": nothing sub (ZipFile zip) {
+                zip.addFile("bad", ShortFile, <ZipAddOptions>{"password": "p", "encryption_method": ZIP_EM_AES_256});
+            },
+            "addPath": nothing sub (ZipFile zip) { zip.addPath(ShortDir, NOTHING, Store); },
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            foreach string mode in ("w", "a", "memory") {
+                string label = i.key + ", " + mode;
+                list<binary> made = ();
+                # with the call that fails and without it
+                foreach bool fails in (True, False) {
+                    string path = newDir() + "/a.zip";
+                    if (mode == "a") {
+                        ZipFile old(path, "w");
+                        old.add("old", binary(strmul("o", 300)), Store);
+                        old.setComment("comment");
+                        old.close();
+                    }
+                    *binary before = mode == "a" ? File::readBinaryFile(path) : NOTHING;
+                    ZipFile zip = mode == "memory" ? new ZipFile() : new ZipFile(path, mode);
+                    if (fails) {
+                        assertThrows("ZIP-ERROR", i.key == "addPath" ? NOTHING : "got shorter", i.value, zip);
+                    }
+                    if (mode == "a") {
+                        zip.setComment("comment");
+                        zip.close();
+                        assertEq(before, File::readBinaryFile(path), label + ": nothing else");
+                        zip = new ZipFile(path, mode);
+                    }
+                    zip.add("one", binary("1"), Store);
+                    if (fails) {
+                        assertThrows("ZIP-ERROR", i.key == "addPath" ? NOTHING : "got shorter", i.value, zip);
+                    }
+                    zip.add("two", binary("2"), Store);
+                    if (mode == "memory") {
+                        push made, zip.toData();
+                    } else {
+                        zip.close();
+                        push made, File::readBinaryFile(path);
+                    }
+                }
+                assertEq(made[1], made[0], label);
+                ZipFile zip(made[0]);
+                assertEq((mode == "a" ? ("old",) : ()) + ("one", "two"), names(zip), label);
+                assertEq((), (select zip.verify(), !$1.valid), label);
+            }
+        }
+    }
+
+    incompleteTest() {
+        if (!hasShortFile() || !is_writable("/dev/full")) {
+            testSkip("no such files");
+        }
+        # nothing can be written here, and nothing be taken back
+        ZipFile zip("/dev/full", "w");
+        assertThrows("ZIP-ERROR", "got shorter", sub () { zip.addFile("bad", ShortFile); });
+        foreach code call in (
+            sub () { zip.add("a", binary("a")); },
+            sub () { zip.addFile("a", "/etc/passwd"); },
+            sub () { zip.addPath("/etc/passwd"); },
+            sub () { zip.openWrite("a"); },
+            sub () { zip.close(); },
+        ) {
+            assertThrows("ZIP-ERROR", "not complete", call);
+        }
+        # it is closed
+        zip.close();
+    }
+
+    passwordTest() {
+        # a password is only for the call that has it
+        foreach int method in (ZIP_EM_TRAD_PKWARE, ZIP_EM_AES_256) {
+            ZipFile zip();
+            hash<ZipAddOptions> opts = <ZipAddOptions>{"password": "secret", "encryption_method": method};
+            zip.add("a", binary("a"), opts);
+            zip.addDirectory("d");
+            zip.addText("t", "t", NOTHING, opts);
+            zip.addSymlink("l", "a");
+            zip.addFile("f", get_script_path(), opts);
+            zip.addDirectory("e");
+            zip.addPath(newDir(), NOTHING, opts);
+            zip.add("b", binary("b"));
+            zip = new ZipFile(zip.toData());
+            list<string> plain = map $1.name, zip.entries(), !$1.is_encrypted;
+            assertEq((), (select ("d/", "l", "e/", "b"), !inlist($1, plain)), method.toString());
+            assertEq((), (select ("a", "t", "f"), inlist($1, plain)), method.toString());
+            assertEq((), (select zip.verify(<ZipExtractOptions>{"password": "secret"}), !$1.valid));
+            assertEq("b", zip.readText("b"));
+        }
+    }
+
+    incompleteEndTest() {
+        if (system("python3 -c 'import fcntl, os; fcntl.F_SEAL_SHRINK, os.memfd_create' 2>/dev/null")) {
+            testSkip("this needs Python and memfd_create()");
+        }
+        # a file that can only get longer, up to a limit: what was written cannot be taken back, and the archive gets no
+        # end
+        string dir = newDir();
+        writeData(dir + "/large", get_random_bytes(2 * 1024 * 1024));
+        writeData(dir + "/w.q", sprintf("%%modern\n%%requires zip\n%%exec-class T\nclass T {\n    constructor() {\n"
+            "        ZipFile zip(ARGV[0], \"w\");\n        zip.add(\"one\", binary(\"1\"));\n"
+            "        try {\n            zip.addFile(\"bad\", %y);\n        } catch (hash<ExceptionInfo> ex) {\n"
+            "            print(ex.desc);\n        }\n"
+            "        try {\n            zip.close();\n        } catch (hash<ExceptionInfo> ex) {\n"
+            "            print(ex.desc);\n        }\n    }\n}\n", dir + "/large"));
+        writeData(dir + "/w.py", "import fcntl, os, resource, signal, subprocess, sys\n"
+            "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+            "resource.setrlimit(resource.RLIMIT_FSIZE, (800 * 1024, 800 * 1024))\n"
+            "fd = os.memfd_create('a', os.MFD_ALLOW_SEALING)\n"
+            "fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK)\n"
+            "out = subprocess.run(['qore', sys.argv[1], '/proc/self/fd/%d' % fd], pass_fds=[fd], capture_output=True,\n"
+            "                     restore_signals=False)\n"
+            "data = os.pread(fd, 1 << 20, 0)\n"
+            "print(out.stdout.decode(), out.stderr.decode(), data[:4] == b'PK\\3\\4', b'PK\\5\\6' in data)\n");
+        string out = backquote(sprintf("python3 %s/w.py %s/w.q", dir, dir));
+        assertRegex("large.*not complete.* True False", out);
+    }
+
+    fullTest() {
+        string dir = newDir();
+        writeData(dir + "/large", get_random_bytes(2 * 1024 * 1024));
+        # the first of these files are written together with what was added before them
+        mkdir(dir + "/many");
+        map writeData(dir + "/many/" + $1, get_random_bytes(2048)), xrange(0, 1000);
+        # the archive with a call that failed, and the same without this call
+        writeData(dir + "/w.q", "%modern\n%requires zip\n%exec-class T\nclass T {\n    constructor() {\n"
+            "        list<binary> data = ();\n"
+            "        hash<ZipAddOptions> opts = <ZipAddOptions>{\"modified\": 2026-01-01};\n"
+            "        foreach bool fail in ((False, True)) {\n"
+            "            {\n                ZipFile zip(ARGV[1], \"w\");\n"
+            "                zip.add(\"old\", ReadOnlyFile::readBinaryFile(ARGV[0] + \"/old\"), opts);\n"
+            "                if (ARGV[2] == \"a\") {\n                    zip.close();\n"
+            "                    zip = new ZipFile(ARGV[1], \"a\");\n                }\n"
+            "                zip.add(\"first\", binary(\"1\"), opts);\n"
+            "                for (int i = 0; fail && i < 2; ++i) {\n                    try {\n"
+            "                        if (i) {\n"
+            "                            zip.addFile(\"large\", ARGV[0] + \"/large\");\n"
+            "                        } else {\n"
+            "                            zip.addPath(ARGV[0] + \"/many\");\n                        }\n"
+            "                        print(\"no exception \");\n"
+            "                    } catch (hash<ExceptionInfo> ex) {\n                        print(ex.err + \" \");\n"
+            "                    }\n                }\n"
+            "                zip.add(\"last\", binary(\"2\"), opts);\n                zip.close();\n            }\n"
+            "            data += ReadOnlyFile::readBinaryFile(ARGV[1]);\n"
+            "            ZipFile zip(ARGV[1]);\n"
+            "            printf(\"%d %d \", zip.count(), (select zip.verify(), $1.valid).size());\n        }\n"
+            "        printf(\"%y\\n\", data[0] == data[1]);\n    }\n}\n");
+        hash<string, string> ways = {
+            "limit": sprintf("trap '' XFSZ; ulimit -f 1600; qore %s/w.q %s %s/x.zip $mode", dir, dir, dir),
+        };
+        # a file system of its own needs no rights where users can have their own namespaces
+        string full = dir + "/full";
+        mkdir(full);
+        if (!system(sprintf("unshare -rm mount -t tmpfs -o size=800k none %s 2>/dev/null", full))) {
+            ways.disk = sprintf(
+                "unshare -rm sh -c 'mount -t tmpfs -o size=800k none %s && qore %s/w.q %s %s/x.zip '$mode",
+                full, dir, dir, full);
+        }
+        # with the larger size, the disk is full while the entry that was added before the call is written
+        foreach int size in (300, 780) {
+            writeData(dir + "/old", get_random_bytes(size * 1024));
+            foreach hash<auto> i in (ways.pairIterator()) {
+                foreach string mode in ("w", "a") {
+                    string out = backquote(sprintf("mode=%s; (%s) 2>&1", mode, i.value));
+                    assertEq("3 3 ZIP-ERROR ZIP-ERROR 3 3 True\n", out, sprintf("%s %s %d", i.key, mode, size));
+                }
+            }
+        }
+    }
+
+    cancelTest() {
+        # it has no content on the disk, but reading it takes some seconds
+        string dir = newDir();
+        string large = dir + "/large";
+        {
+            File f();
+            f.open2(large, O_CREAT | O_WRONLY);
+            f.setPos(2 * 1024 * 1024 * 1024);
+            f.write("x");
+        }
+        hash<string, code<nothing(ZipFile)>> calls = {
+            "addFile": nothing sub (ZipFile zip) { zip.addFile("large", large); },
+            "addPath": nothing sub (ZipFile zip) { zip.addPath(dir); },
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            ZipFile zip();
+            zip.add("one", binary("1"));
+            Counter started(1);
+            Counter done(1);
+            string result = "done";
+            code call = i.value;
+            int tid = background sub () {
+                on_exit done.dec();
+                started.dec();
+                try {
+                    call(zip);
+                } catch (hash<ExceptionInfo> ex) {
+                    result = ex.err;
+                }
+            }();
+            started.waitForZero();
+            # the other thread reads meanwhile
+            compress(strmul("some text ", 3000000));
+            cancel_thread(tid);
+            done.waitForZero();
+            assertEq("THREAD-CANCELLED", result, i.key);
+            zip.add("two", binary("2"));
+            assertEq(("one", "two"), names(new ZipFile(zip.toData())), i.key);
+        }
+    }
+
+    cancelDataTest() {
+        # data in memory: the thread is cancelled before the call, which looks for it after each MiB
+        binary data = binary(strmul("x", 3 * 1024 * 1024));
+        ZipFile zip();
+        Counter started(1);
+        Counter never(1);
+        Counter done(1);
+        string result = "done";
+        int tid = background sub () {
+            on_exit done.dec();
+            try {
+                started.dec();
+                never.waitForZero();
+            } catch (hash<ExceptionInfo> ex) {
+                try {
+                    zip.add("data", data);
+                } catch (hash<ExceptionInfo> ex1) {
+                    result = ex1.err;
+                }
+            }
+        }();
+        started.waitForZero();
+        cancel_thread(tid);
+        done.waitForZero();
+        assertEq("THREAD-CANCELLED", result);
+        zip.add("data", data);
+        zip = new ZipFile(zip.toData());
+        assertEq((("data",), data), (names(zip), zip.read("data")));
+    }
+
+    endTest() {
+        # the end of an archive that gets shorter
+        string path = newDir() + "/a.zip";
+        ZipFile zip(path, "w");
+        zip.add("one", binary("1"), Store);
+        zip.setComment(strmul("c", 5000));
+        zip.close();
+        int size = hstat(path).size;
+        zip = new ZipFile(path, "a");
+        zip.setComment("c");
+        zip.close();
+        assertEq(size - 4999, hstat(path).size);
+        zip = new ZipFile(path);
+        assertEq(("c", ("one",)), (zip.comment(), names(zip)));
+        # a new archive replaces the old one at once
+        zip = new ZipFile(path, "w");
+        assertEq(0, hstat(path).size);
+        zip.close();
+        # a directory has no size, also in the header before the entry
+        mkdir(tmp.path + "/empty");
+        zip = new ZipFile();
+        zip.addPath(tmp.path + "/empty");
+        assertEq(<0000000000000000>, zip.toData().substr(18, 8));
+        # a file that is not an archive stays as it is
+        writeData(path, "some text");
+        assertThrows("ZIP-ERROR", "failed to open", sub () { new ZipFile(path, "a"); });
+        assertEq("some text", File::readTextFile(path));
+        # missing directories are made
+        path = newDir() + "/x/y/a.zip";
+        foreach hash<auto> i in ({"mode": "a", "count": 1}, {"mode": "a", "count": 2}, {"mode": "w", "count": 1}) {
+            zip = new ZipFile(path, i.mode);
+            zip.add("one", binary("1"));
+            zip.close();
+            assertEq(i.count, (new ZipFile(path)).count());
+        }
+    }
+
+    archiveItselfTest() {
+        string dir = newDir();
+        writeData(dir + "/f", "file");
+        mkdir(dir + "/sub");
+        string path = dir + "/sub/a.zip";
+        string base = dir.substr(1);
+        list<string> expected = (base + "/", base + "/f", base + "/sub/");
+        foreach string mode in ("w", "a") {
+            ZipFile zip(path, mode);
+            zip.addPath(dir);
+            # also with another name
+            assertEq(0, system(sprintf("ln %s %s/other", path, dir)));
+            zip.addPath(dir + "/other");
+            zip.addPath(path);
+            zip.addPath(dir + "/sub/*");
+            foreach string name in (path, dir + "/other") {
+                assertThrows("ZIP-ERROR", "the archive itself", sub () { zip.addFile("a", name); });
+            }
+            zip.close();
+            unlink(dir + "/other");
+            assertEq(sort(mode == "w" ? expected : expected + expected), sort(names(new ZipFile(path))), mode);
+        }
+        # another archive is a file as any other
+        ZipFile zip(dir + "/b.zip", "w");
+        zip.addPath(dir);
+        zip.close();
+        assertEq(sort(expected + (base + "/sub/a.zip")), sort(names(new ZipFile(dir + "/b.zip"))));
+    }
+
+    addFileTest() {
+        string dir = newDir();
+        string path = dir + "/f";
+        writeData(path, strmul("text", 100000));
+        chmod(path, 0640);
+        symlink(path, dir + "/link");
+        symlink("none", dir + "/dangling");
+        assertEq(0, system("mkfifo " + dir + "/pipe"));
+        ZipFile zip();
+        foreach string name in (dir, dir + "/pipe", "/dev/null") {
+            assertThrows("ZIP-ERROR", "not a regular file", sub () { zip.addFile("a", name); });
+        }
+        assertThrows("ZIP-ERROR", "failed to add file", sub () { zip.addFile("a", dir + "/dangling"); });
+        assertThrows("ZIP-ERROR", "failed to add file", sub () { zip.addFile("a", dir + "/none"); });
+        zip.addFile("a", path);
+        zip.addFile("//b", dir + "/link");
+        zip = new ZipFile(zip.toData());
+        assertEq(("a", "b"), names(zip));
+        foreach string name in (names(zip)) {
+            assertEq(strmul("text", 100000), zip.readText(name), name);
+            hash<ZipEntryInfo> info = zip.getEntry(name);
+            assertEq((0640, 400000, False), (info.permissions, info.size, info.is_directory), name);
+            # the format has steps of two seconds
+            assertLt(2000, abs((info.modified - hstat(path).mtime).durationMilliseconds()), name);
+        }
+        # the limits: refused before anything is written
+        zip = new ZipFile(limits("max_total_size", 399999));
+        try {
+            zip.addFile("a", path);
+            fail("no limit was reached");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq(("ZIP-LIMIT-ERROR", "max_total_size", path), (ex.err, ex.arg.limit, ex.arg.entry));
+        }
+        zip.setLimits(limits("max_total_size", 400000));
+        zip.addFile("a", path);
+        # each call counts for itself
+        zip.addFile("b", path);
+        assertEq(2, (new ZipFile(zip.toData())).count());
+    }
+
+    policyTest() {
+        string dir = newDir();
+        string outside = newDir();
+        writeData(dir + "/f", "file");
+        writeData(outside + "/f", "outside");
+        symlink(outside + "/f", dir + "/out");
+        symlink("f", dir + "/in");
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(False);
+        sm.addFilesystemAllowedPath(dir, QSEC_READ);
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        code<string(string)> add = string sub (string path) {
+            return SandboxManager::callGoverned(string sub () {
+                ZipFile zip();
+                try {
+                    zip.addFile("a", path);
+                } catch (hash<ExceptionInfo> ex) {
+                    return path =~ /link$/ && ex.desc.find(outside) != -1 ? "outside" : ex.err;
+                }
+                return (new ZipFile(zip.toData())).readText("a");
+            }, p);
+        };
+        assertEq("file", add(dir + "/f"));
+        assertEq("file", add(dir + "/in"));
+        assertEq("FILESYSTEM-ACCESS-DENIED", add(dir + "/out"));
+        assertEq("FILESYSTEM-ACCESS-DENIED", add(outside + "/f"));
+        assertEq("FILESYSTEM-ACCESS-DENIED", add(outside + "/none"));
+
+        # a link that changes meanwhile: the content is never that of the other file
+        # the link exists before the thread starts, as the thread replaces it at once
+        symlink("f", dir + "/link");
+        hash<string, int> seen;
+        {
+            Counter done(1);
+            bool stop = False;
+            background sub () {
+                on_exit done.dec();
+                while (!stop) {
+                    foreach string target in ("f", outside + "/f") {
+                        symlink(target, dir + "/next");
+                        rename(dir + "/next", dir + "/link");
+                    }
+                }
+            }();
+            # also with an exception, as the thread would run forever
+            on_exit {
+                stop = True;
+                done.waitForZero();
+            }
+            for (int i = 0; i < 3000; ++i) {
+                ++seen{add(dir + "/link")};
+            }
+        }
+        assertFalse(seen.hasKey("outside"), sprintf("%y", seen));
+        assertTrue(exists seen.file, sprintf("%y", seen));
+    }
+
+    growTest() {
+        string dir = newDir();
+        string path = dir + "/log";
+        writeData(path, "line\n");
+        Counter done(1);
+        bool stop = False;
+        background sub () {
+            on_exit done.dec();
+            File f();
+            f.open2(path, O_WRONLY | O_APPEND);
+            string text = strmul("line\n", 2000);
+            # at most 100 MB
+            for (int i = 0; !stop && i < 10000; ++i) {
+                f.write(text);
+            }
+        }();
+        on_exit stop = True;
+        ZipFile zip();
+        for (int i = 0; i < 30; ++i) {
+            zip.addFile("file" + i, path);
+            zip.addPath(path);
+        }
+        stop = True;
+        done.waitForZero();
+        zip = new ZipFile(zip.toData());
+        assertEq(60, zip.count());
+        # the size and the checksum of each entry fit its content
+        assertEq((), (select zip.verify(), !$1.valid));
+        # nothing is lost, as the file only grows
+        int last = 0;
+        foreach hash<ZipEntryInfo> info in (zip.entries()) {
+            assertGe(last, info.size, info.name);
+            last = info.size;
+        }
+    }
+
+    growLimitTest() {
+        # a file that grows between looking for it and reading it: what it has then counts
+        string dir = newDir();
+        map writeData(dir + "/f" + $1, "x"), xrange(0, 100);
+        string path = dir + "/log";
+        writeData(path, "x");
+        Counter done(1);
+        bool stop = False;
+        background sub () {
+            on_exit done.dec();
+            File f();
+            f.open2(path, O_WRONLY | O_APPEND);
+            # at most 100 MB
+            for (int i = 0; !stop && i < 1000000; ++i) {
+                f.write(strmul("x", 100));
+            }
+        }();
+        on_exit stop = True;
+        hash<string, int> seen;
+        for (int i = 0; i < 300; ++i) {
+            int limit = hstat(path).size + 2000 + 200 * (i % 100);
+            ZipFile zip(limits("max_total_size", limit));
+            try {
+                zip.addPath(dir);
+                ++seen.ok;
+            } catch (hash<ExceptionInfo> ex) {
+                ++seen{ex.err};
+            }
+            zip = new ZipFile(zip.toData());
+            int size = (foldl $1 + $2, (map $1.size, zip.entries())) ?? 0;
+            assertGe(size, limit);
+        }
+        stop = True;
+        done.waitForZero();
+        assertEq((), (select keys seen, $1 != "ok" && $1 != "ZIP-LIMIT-ERROR"), sprintf("%y", seen));
+    }
+
+    replacedTest() {
+        # one of the directories is replaced by a link, or by another directory, while they are read
+        string outside = newDir();
+        mkdir(outside + "/d");
+        writeData(outside + "/d/secret", "outside");
+        writeData(outside + "/d/f", "outside");
+        string dir = newDir();
+        mkdir(dir + "/a");
+        mkdir(dir + "/a/d");
+        writeData(dir + "/a/d/f", "file");
+        string base = dir.substr(1);
+        foreach bool link in (True, False) {
+            Counter done(1);
+            bool stop = False;
+            background sub () {
+                on_exit done.dec();
+                while (!stop) {
+                    rename(dir + "/a", tmp.path + "/moved");
+                    if (link) {
+                        symlink(outside, dir + "/a");
+                        unlink(dir + "/a");
+                    } else {
+                        rename(outside, dir + "/a");
+                        rename(dir + "/a", outside);
+                    }
+                    rename(tmp.path + "/moved", dir + "/a");
+                }
+            }();
+            on_exit stop = True;
+            hash<string, int> seen;
+            for (int i = 0; i < 3000; ++i) {
+                ZipFile zip();
+                try {
+                    zip.addPath(dir);
+                } catch (hash<ExceptionInfo> ex) {
+                    ++seen{ex.err};
+                    assertEq(0, (new ZipFile(zip.toData())).count(), ex.desc);
+                    continue;
+                }
+                zip = new ZipFile(zip.toData());
+                ++seen.ok;
+                foreach hash<ZipEntryInfo> info in (zip.entries()) {
+                    if (link && info.name =~ /secret/) {
+                        fail("content of another directory: " + info.name);
+                    }
+                    # what was in the other directory is taken as a whole or not at all
+                    if (!info.is_directory && info.name =~ /f$/) {
+                        assertEq(zip.hasEntry(base + "/a/d/secret") ? "outside" : "file", zip.readText(info.name));
+                    }
+                }
+            }
+            stop = True;
+            done.waitForZero();
+            assertEq((), (select keys seen, $1 != "ok" && $1 != "ZIP-ERROR"), sprintf("%y", seen));
+        }
+    }
+
+    movedTest() {
+        # a directory is moved to another place and back: what is beside it there is never added
+        string outside = newDir();
+        string dir = newDir();
+        mkdir(dir + "/d");
+        writeData(dir + "/d/x", "file");
+        list<string> files = map "f" + $1, xrange(0, 6);
+        map writeData(dir + "/" + $1, "file"), files;
+        map writeData(outside + "/" + $1, "outside"), files;
+        Counter done(1);
+        bool stop = False;
+        background sub () {
+            on_exit done.dec();
+            while (!stop) {
+                rename(dir + "/d", outside + "/d");
+                rename(outside + "/d", dir + "/d");
+            }
+        }();
+        on_exit stop = True;
+        int ok = 0;
+        for (int i = 0; i < 3000; ++i) {
+            ZipFile zip();
+            try {
+                zip.addPath(dir);
+                ++ok;
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq("ZIP-ERROR", ex.err, ex.desc);
+            }
+            zip = new ZipFile(zip.toData());
+            assertEq((), (select zip.entries(), !$1.is_directory && zip.readText($1.name) != "file"));
+        }
+        stop = True;
+        done.waitForZero();
+        assertGt(0, ok);
+    }
+
+    actionTest() {
+        string dir = newDir();
+        writeData(dir + "/f", strmul("f", 1000));
+        string path = dir + "/a.zip";
+        hash<string, hash<auto>> requests = {
+            "archive/create": {"output_path": path, "entries": (<auto>{"name": "f", "path": dir + "/f"},)},
+            "archive/add": {"archive_path": path, "entries": (<auto>{"name": "f", "path": dir + "/f"},)},
+            "archive/add-path": {"archive_path": path, "source_path": dir + "/f"},
+        };
+        foreach hash<auto> i in (requests.pairIterator()) {
+            foreach int size in (999, 1000) {
+                {
+                    ZipFile zip(path, "w");
+                    zip.add("old", binary("old"));
+                    zip.close();
+                }
+                AbstractDataProvider dp
+                    = DataProvider::getFactoryObjectFromString(sprintf("zip{max_total_size=%d}/%s", size, i.key));
+                string result = "ok";
+                try {
+                    dp.doRequest(i.value);
+                } catch (hash<ExceptionInfo> ex) {
+                    result = ex.arg.limit ?? ex.err;
+                }
+                assertEq(size == 1000 ? "ok" : "max_total_size", result, i.key);
+                assertEq((i.key == "archive/create" ? 0 : 1) + (size == 1000 ? 1 : 0), (new ZipFile(path)).count(),
+                    i.key);
+            }
+        }
+    }
+}

@@ -25,13 +25,14 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! Compress data data provider
-public class ZipCompressDataDataProvider inherits AbstractDataProvider {
+public class ZipCompressDataDataProvider inherits ZipDataProviderBase {
     public {
         #! Provider info
         const ProviderInfo = <DataProviderInfo>{
             "name": "compress",
             "desc": "Compress data into a ZIP archive",
             "type": "ZipCompressDataDataProvider",
+            "constructor_options": ZipDataProviderBase::ConstructorOptions,
             "supports_request": True,
         };
 
@@ -42,12 +43,11 @@ public class ZipCompressDataDataProvider inherits AbstractDataProvider {
         static ZipCompressDataResponseDataType ResponseType();
     }
 
-    private {
-        *hash<auto> opts;
+    constructor(*hash<auto> opts) : ZipDataProviderBase(opts) {
     }
 
-    constructor(*hash<auto> opts) {
-        self.opts = opts;
+    #! Creates the object with the given limits
+    constructor(ZipLimits limits) : ZipDataProviderBase(limits) {
     }
 
     string getName() {
@@ -73,7 +73,7 @@ public class ZipCompressDataDataProvider inherits AbstractDataProvider {
         zip_check_caller_location("output_location", request.output_location);
         @debug(log(LoggerLevel::DEBUG, "doRequestImpl: compressing %d entries", request.entries.size()));
 
-        ZipFile zip();
+        ZipFile zip = openArchive("w");
 
         foreach hash<auto> entry in (request.entries) {
             hash<ZipAddOptions> add_opts();

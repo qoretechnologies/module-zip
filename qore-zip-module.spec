@@ -11,7 +11,7 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-zip-module
-Version: 1.2.0
+Version: 1.3.0
 Release: 1%{?dist}
 Summary: ZIP archives, compression and encryption for Qore
 License: MIT AND Zlib
@@ -100,6 +100,7 @@ hardlink -t -O %{buildroot}%{_docdir}/%{name}-doc
 . %{_rpmconfigdir}/qore/module-env.sh
 QORE_MINIZIP_SOURCE_DIR="$PWD/minizip-ng-4.2.2" \
   python3 -B -W error -m unittest discover -s test -p test_minizip_memory.py -v
+python3 -B -W error -m unittest discover -s test -p test_glob_pattern.py -v
 python3 -B -W error test/test_zstd_discovery.py -v
 python3 -B -W error test/test_uninstall.py -v
 for test in test/*.qtest; do
@@ -129,6 +130,9 @@ qore-data-provider-i18n --no-color --check-source-tree --require-standard-locale
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Mon Dec 28 2026 David Nichols <david@qore.org> - 1.3.0-1
+- Update to version 1.3.0: limits for what one call can read from an archive.
+
 * Sun Dec 27 2026 David Nichols <david@qore.org> - 1.2.0-1
 - Update to version 1.2.0: all entries of an archive are checked before the
   first one is written.

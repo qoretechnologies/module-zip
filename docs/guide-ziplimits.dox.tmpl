@@ -1,0 +1,96 @@
+/* Copyright (C) 2026 Qore Technologies, s.r.o. */
+
+/** @page ziplimits Limits
+
+    @tableofcontents
+
+    An archive can be much smaller than its content, and several of its entries can use the same data. So each call
+    that reads an archive counts what it reads, and ends with \c ZIP-LIMIT-ERROR when a limit is reached. So do the
+    calls that add files to an archive.
+
+    |!Option|!Default|!What is counted
+    |\c max_entries|250000|the entries of an archive, and the directories that are made for their paths; the files and directories that are found for a path to add
+    |\c max_entry_size|1 GiB|the content of one entry that is returned in memory
+    |\c max_memory_size|1 GiB|the content that a call returns in memory, and the names and other information of all entries that it returns or needs; also the size of a new archive in memory
+    |\c max_total_size|64 GiB|all data that a call unpacks or copies, or reads from files to add them
+    |\c max_ratio|200|how many times larger than the whole archive the unpacked data can be; compared only when a call has unpacked more than 8 GiB, so it ends nothing below that
+
+    @section ziplimits_set Setting Limits
+
+    @ref Qore::Zip::ZipLimits "ZipLimits" has the limits. An object of this class is given to the constructor of a
+    @ref Qore::Zip::ZipFile "ZipFile", to @ref Qore::Zip::ZipFile::setLimits() "ZipFile::setLimits()", or to one of
+    the static methods that read archives:
+
+    @code{.py}
+# an archive with the image of a disk that is nearly empty
+ZipLimits limits(<ZipLimitOptions>{"max_ratio": 10000});
+ZipFile zip("disk.zip", "r", False, limits);
+zip.extractAll("/dest");
+    @endcode
+
+    The providers of the @ref zipdataproviderintro "ZipDataProvider" module have an option of the same name for each
+    limit, which holds for reading and for writing; it is given when a provider is created, and the requests have none:
+
+    @verbatim qdp 'zip{max_entries=1000}/archive/list' input_path=archive.zip
+    @endverbatim
+
+    \c qzip has the option <tt>--limit</tt>, as in <tt>qzip extract --limit max_total_size=100G archive.zip</tt>.
+
+    Code that a sandbox governs, or that is restricted from the \c PROCESS_CONTROL functional domain, cannot raise a
+    limit: a new @ref Qore::Zip::ZipLimits "ZipLimits" object cannot have more than the defaults, and
+    @ref Qore::Zip::ZipFile::setLimits() "ZipFile::setLimits()" cannot raise what is set. This also holds for code
+    that an object was lent to. Who gets an archive or a provider from the host uses it with the limits that the host
+    has set, and can lower them.
+
+    @section ziplimits_count How It Is Counted
+
+    - Each call counts for itself. Code that reads the entries of an archive one by one must count them itself.
+      @ref Qore::Zip::ZipFile::readAll() "ZipFile::readAll()" reads several entries in one call.
+    - A @ref Qore::Zip::ZipInputStream "ZipInputStream" counts what is read from it, with the limits that the archive
+      had when it was opened.
+    - @ref Qore::Zip::ZipFile::diff() "ZipFile::diff()" counts the entries of each archive for itself, and all else
+      for both together.
+    - A new archive in memory is counted while entries are added to it. A call that would make it larger than
+      \c max_memory_size is refused, and the archive is as it was before this call.
+    - A @ref Qore::Zip::ZipOutputStream "ZipOutputStream" keeps its entry in memory until it is closed. This is counted
+      for an archive in memory; there is no limit for a stream of an archive file.
+    - @ref Qore::Zip::ZipFile::replaceEntries() "ZipFile::replaceEntries()" copies unchanged entries as they are, so
+      what counts is their size in the archive.
+    - @ref Qore::Zip::ZipFile::addPath() "ZipFile::addPath()" counts what it finds for \c max_entries, also links that
+      it leaves out, the paths for \c max_memory_size, and the content of the files for \c max_total_size.
+      @ref Qore::Zip::ZipFile::addFile() "ZipFile::addFile()" counts the content of its file for \c max_total_size.
+    - When links are extracted, the system can need up to 4096 steps to follow the target of each of them. They are
+      not counted, so the time for an archive with many links is only limited by \c max_entries.
+    - The size of an archive in several parts is that of all parts.
+    - A directory that an extraction makes counts for \c max_entries, also if it is an entry itself, and its path for
+      \c max_memory_size. A path that is longer than the system allows is refused with \c ZIP-ERROR before anything is
+      written.
+    - The compressed directory that an archive can have is unpacked when the archive is opened; its size counts for
+      \c max_memory_size.
+    - The image of a disk that is nearly empty can be compressed to less than a thousandth of its size. It needs a
+      higher \c max_ratio if it is larger than 8 GiB.
+    - There is no limit for the time. Each call ends when its thread is cancelled.
+
+    @section ziplimits_error The Exception
+
+    The argument of \c ZIP-LIMIT-ERROR is a hash with these keys:
+    - \c limit: the name of the option
+    - \c allowed: its value
+    - \c entry: the name of the entry that was read, if it is about one
+    - \c written: the paths of the files, directories and links that the call has made; they stay there. The file of
+      the entry that reached the limit is not there, and an old file of its name stays as it was.
+
+    @ref Qore::Zip::ZipFile::recompress() "ZipFile::recompress()" and
+    @ref Qore::Zip::ZipFile::replaceEntries() "ZipFile::replaceEntries()" leave the archive as it is.
+
+    @code{.py}
+try {
+    zip.extractAll("/dest");
+} catch (hash<ExceptionInfo> ex) {
+    if (ex.err == "ZIP-LIMIT-ERROR") {
+        printf("%s; %d files and directories were made\n", ex.desc, ex.arg.written.size());
+    }
+    rethrow;
+}
+    @endcode
+*/

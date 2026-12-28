@@ -25,13 +25,14 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! Extract file data provider
-public class ZipExtractFileDataProvider inherits AbstractDataProvider {
+public class ZipExtractFileDataProvider inherits ZipDataProviderBase {
     public {
         #! Provider info
         const ProviderInfo = <DataProviderInfo>{
             "name": "extract",
             "desc": "Extract a single file from a ZIP archive",
             "type": "ZipExtractFileDataProvider",
+            "constructor_options": ZipDataProviderBase::ConstructorOptions,
             "supports_request": True,
         };
 
@@ -42,12 +43,11 @@ public class ZipExtractFileDataProvider inherits AbstractDataProvider {
         static ZipExtractFileResponseDataType ResponseType();
     }
 
-    private {
-        *hash<auto> opts;
+    constructor(*hash<auto> opts) : ZipDataProviderBase(opts) {
     }
 
-    constructor(*hash<auto> opts) {
-        self.opts = opts;
+    #! Creates the object with the given limits
+    constructor(ZipLimits limits) : ZipDataProviderBase(limits) {
     }
 
     string getName() {
@@ -81,14 +81,8 @@ public class ZipExtractFileDataProvider inherits AbstractDataProvider {
             archive_data = FileLocationHandler::getBinaryFileFromLocation(request.archive_location);
         }
 
-        ZipFile zip;
-        if (request.archive_path) {
-            zip = new ZipFile(request.archive_path, "r", request.recover);
-        } else if (archive_data) {
-            zip = new ZipFile(archive_data, request.recover);
-        } else {
-            throw "ZIP-ERROR", "one of 'archive_path', 'archive_data', or 'archive_location' must be provided";
-        }
+        ZipFile zip = openArchive("r", request.archive_path, archive_data, request.recover,
+            "one of 'archive_path', 'archive_data', or 'archive_location' must be provided");
 
         binary data = zip.read(request.entry_name);
         zip.close();

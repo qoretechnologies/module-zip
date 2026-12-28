@@ -25,22 +25,22 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! Archive operations provider
-public class ZipArchiveDataProvider inherits AbstractDataProvider {
+public class ZipArchiveDataProvider inherits ZipDataProviderBase {
     public {
         const ProviderInfo = <DataProviderInfo>{
             "name": "archive",
             "desc": "ZIP archive operations",
             "type": "ZipArchiveDataProvider",
+            "constructor_options": ZipDataProviderBase::ConstructorOptions,
             "supports_children": True,
         };
     }
 
-    private {
-        *hash<auto> opts;
+    constructor(*hash<auto> opts) : ZipDataProviderBase(opts) {
     }
 
-    constructor(*hash<auto> opts) {
-        self.opts = opts;
+    #! Creates the object with the given limits
+    constructor(ZipLimits limits) : ZipDataProviderBase(limits) {
     }
 
     string getName() {
@@ -54,21 +54,21 @@ public class ZipArchiveDataProvider inherits AbstractDataProvider {
     private *AbstractDataProvider getChildProviderImpl(string name) {
         switch (name) {
             case "create":
-                return new ZipCreateArchiveDataProvider(opts);
+                return new ZipCreateArchiveDataProvider(limits);
             case "extract":
-                return new ZipExtractArchiveDataProvider(opts);
+                return new ZipExtractArchiveDataProvider(limits);
             case "list":
-                return new ZipListArchiveDataProvider(opts);
+                return new ZipListArchiveDataProvider(limits);
             case "info":
-                return new ZipArchiveInfoDataProvider(opts);
+                return new ZipArchiveInfoDataProvider(limits);
             case "verify":
-                return new ZipVerifyArchiveDataProvider(opts);
+                return new ZipVerifyArchiveDataProvider(limits);
             case "add":
-                return new ZipAddFilesDataProvider(opts);
+                return new ZipAddFilesDataProvider(limits);
             case "add-path":
-                return new ZipAddPathDataProvider(opts);
+                return new ZipAddPathDataProvider(limits);
             case "replace":
-                return new ZipReplaceEntriesDataProvider(opts);
+                return new ZipReplaceEntriesDataProvider(limits);
         }
         return NOTHING;
     }

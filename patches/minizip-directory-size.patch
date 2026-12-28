@@ -1,0 +1,77 @@
+--- a/mz.h
++++ b/mz.h
+@@ -45,6 +45,7 @@
+ #define MZ_WRITE_ERROR    (-116)
+ #define MZ_SIGN_ERROR     (-117)
+ #define MZ_SYMLINK_ERROR  (-118)
++#define MZ_CD_SIZE_ERROR  (-119)
+ 
+ /* MZ_OPEN */
+ #define MZ_OPEN_MODE_READ      (0x01)
+--- a/mz_zip_rw.c
++++ b/mz_zip_rw.c
+@@ -59,6 +59,7 @@
+     uint8_t cd_zipped;
+     uint8_t entry_verified;
+     uint8_t recover;
++    int64_t max_cd_size;
+     const char *destination_dir;
+ } mz_zip_reader;
+ 
+@@ -95,7 +96,10 @@
+         return err;
+     }
+ 
+-    mz_zip_reader_unzip_cd(reader);
++    if (mz_zip_reader_unzip_cd(reader) == MZ_CD_SIZE_ERROR) {
++        mz_zip_reader_close(reader);
++        return MZ_CD_SIZE_ERROR;
++    }
+     return MZ_OK;
+ }
+ 
+@@ -265,6 +269,9 @@
+     if (strcmp(cd_info->filename, MZ_ZIP_CD_FILENAME) != 0)
+         return mz_zip_reader_goto_first_entry(reader);
+ 
++    if (cd_info->uncompressed_size > reader->max_cd_size || cd_info->uncompressed_size > INT32_MAX)
++        return MZ_CD_SIZE_ERROR;
++
+     err = mz_zip_reader_entry_open(reader);
+     if (err != MZ_OK)
+         return err;
+@@ -983,6 +990,14 @@
+     return mz_zip_get_comment(reader->zip_handle, comment);
+ }
+ 
++int32_t mz_zip_reader_set_max_cd_size(void *handle, int64_t size) {
++    mz_zip_reader *reader = (mz_zip_reader *)handle;
++    if (!reader)
++        return MZ_PARAM_ERROR;
++    reader->max_cd_size = size;
++    return MZ_OK;
++}
++
+ int32_t mz_zip_reader_set_recover(void *handle, uint8_t recover) {
+     mz_zip_reader *reader = (mz_zip_reader *)handle;
+     if (!reader)
+@@ -1053,6 +1068,7 @@
+     mz_zip_reader *reader = (mz_zip_reader *)calloc(1, sizeof(mz_zip_reader));
+     if (reader) {
+         reader->recover = 1;
++        reader->max_cd_size = INT32_MAX;
+         reader->progress_cb_interval_ms = MZ_DEFAULT_PROGRESS_INTERVAL;
+     }
+     return reader;
+--- a/mz_zip_rw.h
++++ b/mz_zip_rw.h
+@@ -120,6 +120,9 @@
+ int32_t mz_zip_reader_get_comment(void *handle, const char **comment);
+ /* Gets the comment for the central directory */
+ 
++int32_t mz_zip_reader_set_max_cd_size(void *handle, int64_t size);
++/* Sets the largest size of a compressed central directory after it is uncompressed */
++
+ int32_t mz_zip_reader_set_recover(void *handle, uint8_t recover);
+ /* Sets the ability to recover the central dir by reading local file headers */
+ 
