@@ -78,14 +78,8 @@ public class ZipDecompressDataDataProvider inherits ZipDataProviderBase {
             archive_data = FileLocationHandler::getBinaryFileFromLocation(request.archive_location);
         }
 
-        ZipFile zip;
-        if (request.archive_path) {
-            zip = new ZipFile(request.archive_path, "r", request.recover, limits);
-        } else if (archive_data) {
-            zip = new ZipFile(archive_data, request.recover, limits);
-        } else {
-            throw "ZIP-ERROR", "one of 'data', 'archive_path', or 'archive_location' must be provided";
-        }
+        ZipFile zip = openArchive("r", request.archive_path, archive_data, request.recover,
+            "one of 'data', 'archive_path', or 'archive_location' must be provided");
 
         @debug(log(LoggerLevel::DEBUG, "doRequestImpl: decompressing archive"));
 

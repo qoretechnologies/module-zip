@@ -168,7 +168,7 @@ class QZip {
     private {
         TerminalColor c;
 
-        #! The limits for reading archives; set by parseOpts()
+        #! The limits for each archive; set by parseOpts()
         *ZipLimits limits;
     }
 
@@ -238,7 +238,7 @@ class QZip {
         printf("  %-20s %s\n", tc.key("-h, --help"), "Show help");
         printf("  %-20s %s\n", tc.key("-C, --no-color"), "Disable color output");
         printf("  %-20s %s\n", tc.key("-p, --password"), "Archive password");
-        printf("  %-20s %s\n", tc.key("--limit"), "Limit for reading archives, as in max_total_size=100G");
+        printf("  %-20s %s\n", tc.key("--limit"), "Limit for the command, as in max_total_size=100G");
         printf("  %-20s %s\n", tc.key("--version"), "Show version");
         printf("\nRun %s for command-specific help.\n", tc.cyan("qzip <command> --help"));
     }
@@ -264,7 +264,7 @@ class QZip {
         return opts;
     }
 
-    # Returns the limits for reading archives from values such as "max_total_size=100G"
+    # Returns the limits for an archive from values such as "max_total_size=100G"
     private *ZipLimits getLimits(*softlist<string> args) {
         if (!args) {
             return;
@@ -521,7 +521,7 @@ class QZip {
         string archive_path = shift ARGV;
         list<auto> inputs = ARGV;
 
-        ZipFile zip(archive_path, "w");
+        ZipFile zip(archive_path, "w", False, limits);
 
         hash<ZipAddOptions> add_opts();
         if (opts.compression) {
@@ -736,7 +736,7 @@ class QZip {
         string archive_path = shift ARGV;
         list<auto> inputs = ARGV;
 
-        ZipFile zip(archive_path, "a");
+        ZipFile zip(archive_path, "a", False, limits);
 
         hash<ZipAddOptions> add_opts();
         if (opts.compression) {
@@ -799,7 +799,7 @@ class QZip {
         string archive_path = shift ARGV;
         string source_path = shift ARGV;
 
-        ZipFile zip(archive_path, "a");
+        ZipFile zip(archive_path, "a", False, limits);
 
         hash<ZipAddOptions> add_opts();
         if (opts.compression) {

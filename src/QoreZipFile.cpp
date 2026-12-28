@@ -25,6 +25,7 @@
 */
 
 #include "QoreZipFile.h"
+#include "GlobPattern.h"
 #include "ZipInputStream.h"
 #include "ZipOutputStream.h"
 
@@ -46,6 +47,41 @@ DLLLOCAL extern qore_classid_t CID_ZIPINPUTSTREAM;
 DLLLOCAL extern qore_classid_t CID_ZIPOUTPUTSTREAM;
 DLLLOCAL extern QoreClass* QC_ZIPINPUTSTREAM;
 DLLLOCAL extern QoreClass* QC_ZIPOUTPUTSTREAM;
+
+//! A file descriptor that is closed with the object
+class ZipFdHolder {
+public:
+    DLLLOCAL explicit ZipFdHolder(int fd = -1) : fd(fd) {
+    }
+
+    ZipFdHolder(const ZipFdHolder&) = delete;
+    ZipFdHolder& operator=(const ZipFdHolder&) = delete;
+
+    DLLLOCAL ~ZipFdHolder() {
+        reset();
+    }
+
+    DLLLOCAL int get() const {
+        return fd;
+    }
+
+    //! Closes the descriptor, and takes another one; returns what close() returned
+    DLLLOCAL int reset(int nfd = -1) {
+        int rc = fd >= 0 ? close(fd) : 0;
+        fd = nfd;
+        return rc;
+    }
+
+    //! Gives the descriptor away
+    DLLLOCAL int release() {
+        int rv = fd;
+        fd = -1;
+        return rv;
+    }
+
+private:
+    int fd;
+};
 
 // Constructor for file-based archive
 QoreZipFile::QoreZipFile(const char* path, ZipMode m, const ZipLimitValues& limits, ExceptionSink* xsink, bool recover)
@@ -197,16 +233,118 @@ int64 ZipMemoryWriter::getSize() const {
     return size;
 }
 
+ZipFileWriter::ZipFileWriter() {
+    static mz_stream_vtbl vtbl = {
+        open,
+        [](void* s) -> int32_t { return get(s).file ? MZ_OK : MZ_OPEN_ERROR; },
+        [](void* s, void* buf, int32_t size) -> int32_t {
+            size_t rc = fread(buf, 1, size, get(s).file);
+            return rc < (size_t)size && ferror(get(s).file) ? MZ_READ_ERROR : (int32_t)rc;
+        },
+        [](void* s, const void* buf, int32_t size) -> int32_t {
+            return !get(s).failed && fwrite(buf, 1, size, get(s).file) == (size_t)size ? size : MZ_WRITE_ERROR;
+        },
+        [](void* s) -> int64_t { return ftello(get(s).file); },
+        [](void* s, int64_t offset, int32_t origin) -> int32_t {
+            return fseeko(get(s).file, offset, origin == MZ_SEEK_SET ? SEEK_SET : origin == MZ_SEEK_CUR ? SEEK_CUR
+                : SEEK_END) ? MZ_SEEK_ERROR : MZ_OK;
+        },
+        close,
+        [](void*) -> int32_t { return errno; },
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+    };
+    stream.vtbl = &vtbl;
+    stream.base = nullptr;
+}
+
+int32_t ZipFileWriter::open(void* ptr, const char* path, int32_t mode) {
+    ZipFileWriter& self = get(ptr);
+    const bool append = mode & MZ_OPEN_MODE_APPEND;
+    ZipFdHolder fd(::open(path, O_RDWR | O_CLOEXEC | (append ? 0 : O_CREAT | O_TRUNC), S_IRUSR | S_IWUSR | S_IRGRP));
+    struct stat st;
+    if (fd.get() < 0 || fstat(fd.get(), &st)) {
+        return MZ_OPEN_ERROR;
+    }
+    self.file = fdopen(fd.get(), "r+");
+    if (!self.file) {
+        return MZ_OPEN_ERROR;
+    }
+    fd.release();
+    self.dev = st.st_dev;
+    self.ino = st.st_ino;
+    return append && fseeko(self.file, 0, SEEK_END) ? MZ_SEEK_ERROR : MZ_OK;
+}
+
+int32_t ZipFileWriter::close(void* ptr) {
+    ZipFileWriter& self = get(ptr);
+    FILE* f = self.file;
+    self.file = nullptr;
+    return f && fclose(f) ? MZ_CLOSE_ERROR : MZ_OK;
+}
+
+int ZipFileWriter::cut(int64 size) {
+    if (!file || fflush(file) || fseeko(file, size, SEEK_SET)) {
+        return -1;
+    }
+    int rc;
+    do {
+        rc = ftruncate(fileno(file), size);
+    } while (rc && errno == EINTR);
+    return rc;
+}
+
+QoreZipFile::WriteGuard::WriteGuard(QoreZipFile& zip) : zip(zip) {
+    void* handle = nullptr;
+    void* directory = nullptr;
+    if (mz_zip_writer_get_zip_handle(zip.writer, &handle) == MZ_OK
+        && mz_zip_get_cd_mem_stream(handle, &directory) == MZ_OK) {
+        pos.data = mz_stream_tell(zip.getOutput());
+        pos.directory = mz_stream_tell(directory);
+        mz_zip_get_number_entry(handle, &pos.entries);
+    }
+}
+
+void QoreZipFile::goBack(const ZipWritePosition& pos) {
+    void* handle = nullptr;
+    void* directory = nullptr;
+    if (pos.data < 0 || pos.directory < 0 || mz_zip_writer_get_zip_handle(writer, &handle) != MZ_OK
+        || mz_zip_get_cd_mem_stream(handle, &directory) != MZ_OK) {
+        incomplete = true;
+        return;
+    }
+    // this also writes the end of the entry, which is taken back with the rest, or cannot be written
+    if (mz_zip_entry_is_open(handle) == MZ_OK) {
+        mz_zip_entry_close(handle);
+    }
+    mz_zip_set_number_entry(handle, pos.entries);
+    if (mz_stream_seek(directory, pos.directory, MZ_SEEK_SET) != MZ_OK) {
+        incomplete = true;
+        return;
+    }
+    mz_stream_mem_set_buffer_limit(directory, (int32_t)pos.directory);
+    if (!in_memory) {
+        incomplete = file_writer.cut(pos.data);
+        return;
+    }
+    memory_writer.needed = 0;
+    if (mz_stream_seek(mem_stream, pos.data, MZ_SEEK_SET) != MZ_OK) {
+        incomplete = true;
+        return;
+    }
+    mz_stream_mem_set_buffer_limit(mem_stream, (int32_t)pos.data);
+}
+
+void QoreZipFile::raiseIncomplete(ExceptionSink* xsink) const {
+    xsink->raiseException("ZIP-ERROR", "the archive is not complete: a call that failed had written a part of an "
+        "entry, which could not be taken back");
+}
+
 bool QoreZipFile::raiseMemory(ExceptionSink* xsink) const {
-    if (!memory_writer.needed) {
-        return false;
-    }
     ZipCounter counter(getLimits(), 0, "writing a ZIP archive in memory");
-    if (!counter.addMemory(memory_writer.needed, nullptr, xsink)) {
-        xsink->raiseException("ZIP-ERROR", "the archive is not complete: it needed more memory than the "
-            "limits allowed");
-    }
-    return true;
+    return memory_writer.needed && counter.addMemory(memory_writer.needed, nullptr, xsink);
 }
 
 int QoreZipFile::checkMemory(size_t size, ExceptionSink* xsink) {
@@ -263,13 +401,15 @@ QoreZipFile::QoreZipFile(const ZipLimitValues& limits, ExceptionSink* xsink)
 }
 
 //! Writes an entry of any size
-static int32_t zip_write_data(void* writer, const BinaryNode* data, mz_zip_file* file_info) {
+static int32_t zip_write_data(void* writer, const BinaryNode* data, mz_zip_file* file_info, ExceptionSink* xsink) {
     // mz_zip_writer_add_buffer takes a signed 32-bit total length. Keep the
     // entry size intact and let minizip request a chunk at a time instead.
     struct Cursor {
         const char* ptr;
         size_t remaining;
-    } cursor{static_cast<const char*>(data->getPtr()), data->size()};
+        size_t unchecked;
+        ExceptionSink* xsink;
+    } cursor{static_cast<const char*>(data->getPtr()), data->size(), 0, xsink};
     auto read_chunk = [](void* stream, void* dest, int32_t size) -> int32_t {
         auto& src = *static_cast<Cursor*>(stream);
         size_t n = std::min<size_t>(src.remaining, size);
@@ -277,6 +417,13 @@ static int32_t zip_write_data(void* writer, const BinaryNode* data, mz_zip_file*
             memcpy(dest, src.ptr, n);
             src.ptr += n;
             src.remaining -= n;
+            src.unchecked += n;
+            if (src.unchecked >= 1024 * 1024) {
+                src.unchecked = 0;
+                if (qore_check_cancel(src.xsink, "adding entry to ZIP archive")) {
+                    return MZ_INTERNAL_ERROR;
+                }
+            }
         }
         return static_cast<int32_t>(n);
     };
@@ -393,6 +540,24 @@ static int32_t zip_close_writer(void*& writer) {
     return err;
 }
 
+int32_t QoreZipFile::closeWriter() {
+    // an archive that is not complete gets no end, so that nothing takes it for a valid one
+    file_writer.failed = incomplete;
+    int32_t err = zip_close_writer(writer);
+    if (split_stream) {
+        // the archive can have been longer before
+        if (err == MZ_OK && file_writer.cut(ftello(file_writer.file))) {
+            err = MZ_WRITE_ERROR;
+        }
+        int32_t close_err = mz_stream_split_close(split_stream);
+        mz_stream_split_delete(&split_stream);
+        if (err == MZ_OK) {
+            err = close_err;
+        }
+    }
+    return err;
+}
+
 QoreZipFile::~QoreZipFile() {
     ExceptionSink xsink;
     close(&xsink);
@@ -441,13 +606,35 @@ void QoreZipFile::openWrite(ExceptionSink* xsink) {
         return;
     }
 
-    int32_t err = mz_zip_writer_open_file(writer, filepath.c_str(), 0,
-        (mode == ZIP_MODE_APPEND) ? 1 : 0);
+    const char* path = filepath.c_str();
+    // a file that is not there is made, also its directory
+    const bool append = mode == ZIP_MODE_APPEND && mz_os_file_exists(path) == MZ_OK;
+    size_t pos = filepath.rfind('/');
+    if (pos != std::string::npos && pos) {
+        std::string dir = filepath.substr(0, pos);
+        if (mz_os_file_exists(dir.c_str()) != MZ_OK) {
+            mz_dir_make(dir.c_str());
+        }
+    }
+    // as mz_zip_writer_open_file(), with file_writer in the place of minizip's streams for a file and its buffer
+    split_stream = mz_stream_split_create();
+    int32_t err = split_stream ? MZ_OK : MZ_MEM_ERROR;
+    if (err == MZ_OK) {
+        mz_stream_set_base(split_stream, &file_writer);
+        err = mz_stream_open(split_stream, path, MZ_OPEN_MODE_READWRITE
+            | (append ? MZ_OPEN_MODE_APPEND : MZ_OPEN_MODE_CREATE));
+    }
+    if (err == MZ_OK) {
+        err = mz_zip_writer_open(writer, split_stream, append);
+    }
     if (err != MZ_OK) {
         mz_zip_writer_delete(&writer);
         writer = nullptr;
-        xsink->raiseException("ZIP-ERROR", "failed to open ZIP archive '%s' for writing: error %d",
-                              filepath.c_str(), err);
+        if (split_stream) {
+            mz_stream_split_close(split_stream);
+            mz_stream_split_delete(&split_stream);
+        }
+        xsink->raiseException("ZIP-ERROR", "failed to open ZIP archive '%s' for writing: error %d", path, err);
     }
 }
 
@@ -470,7 +657,7 @@ void QoreZipFile::close(ExceptionSink* xsink) {
 
     int32_t err = MZ_OK;
     if (writer) {
-        err = zip_close_writer(writer);
+        err = closeWriter();
     }
 
     if (mem_stream) {
@@ -482,6 +669,10 @@ void QoreZipFile::close(ExceptionSink* xsink) {
     source_data = nullptr;
     closed = true;
 
+    if (incomplete) {
+        raiseIncomplete(xsink);
+        return;
+    }
     // an archive in memory is dropped here, so it does not have to be complete
     if (err != MZ_OK && !memory_writer.needed) {
         xsink->raiseException("ZIP-ERROR", "failed to write the end of the archive: error %d", err);
@@ -502,6 +693,11 @@ BinaryNode* QoreZipFile::toData(ExceptionSink* xsink) {
     }
 
     if (checkUnused("finalize", xsink)) {
+        return nullptr;
+    }
+
+    if (incomplete) {
+        raiseIncomplete(xsink);
         return nullptr;
     }
 
@@ -599,7 +795,8 @@ bool QoreZipFile::checkOpenUnlocked(ExceptionSink* xsink, bool forWrite) {
         return false;
     }
 
-    if (forWrite && raiseMemory(xsink)) {
+    if (forWrite && incomplete) {
+        raiseIncomplete(xsink);
         return false;
     }
     return true;
@@ -1269,6 +1466,145 @@ bool QoreZipFile::checkPasswordAvailableUnlocked(const std::string& pwd, const Q
     return true;
 }
 
+//! Checks if the policy allows to read a path
+static bool zip_can_read(const std::string& path, ExceptionSink* xsink) {
+    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+    return !smh || smh->checkFilesystemAccess(path.empty() ? "." : path.c_str(), QSEC_READ, xsink);
+}
+
+//! Returns the real path of an open file, or an empty string if it cannot be found
+static std::string zip_real_path(int fd) {
+#ifdef F_GETPATH
+    std::vector<char> buf(PATH_MAX);
+    return fcntl(fd, F_GETPATH, buf.data()) ? std::string() : std::string(buf.data());
+#else
+    std::vector<char> buf(PATH_MAX);
+    const std::string link = "/proc/self/fd/" + std::to_string(fd);
+    ssize_t size = readlink(link.c_str(), buf.data(), buf.size());
+    struct stat st[2];
+    // the name of a file that has none any more says so, and so is that of no file
+    std::string rv(buf.data(), size > 0 && size < (ssize_t)buf.size() ? size : 0);
+    return !rv.empty() && !stat(rv.c_str(), &st[0]) && !fstat(fd, &st[1]) && st[0].st_dev == st[1].st_dev
+        && st[0].st_ino == st[1].st_ino ? rv : std::string();
+#endif
+}
+
+//! Asks the policy for the real path of what was opened, as a link on the way to it can change meanwhile
+static bool zip_can_read_opened(int fd, const char* path, ExceptionSink* xsink) {
+    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+    if (!smh) {
+        return true;
+    }
+    const std::string real = zip_real_path(fd);
+    if (real.empty()) {
+        xsink->raiseException("ZIP-ERROR", "failed to add '%s': its real path cannot be found", path);
+        return false;
+    }
+    ExceptionSink denied;
+    if (!smh->checkFilesystemAccess(real.c_str(), QSEC_READ, &denied)) {
+        // the caller only gets to know the path that it gave
+        denied.clear();
+        xsink->raiseException("FILESYSTEM-ACCESS-DENIED", "Access to '%s' denied: it was replaced by a link to a path "
+            "that the security policy does not permit to read", path);
+        return false;
+    }
+    return true;
+}
+
+//! Opens a file whose content is added to an archive; links are followed
+/**
+
+    @param st set to the information about the file
+
+    @return the descriptor, or -1 for an exception
+*/
+static int zip_open_source(const char* path, struct stat& st, ExceptionSink* xsink) {
+    if (!zip_can_read(path, xsink) || qore_check_cancel(xsink, "adding file to ZIP archive")) {
+        return -1;
+    }
+    // a device can do something when it is opened, so it is only opened if it was a file before
+    if (stat(path, &st)) {
+        xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to add file '%s'", path);
+        return -1;
+    }
+    bool regular = S_ISREG(st.st_mode);
+    ZipFdHolder fd(regular ? open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1);
+    if (regular && (fd.get() < 0 || fstat(fd.get(), &st))) {
+        xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to add file '%s'", path);
+        return -1;
+    }
+    if (!regular || !S_ISREG(st.st_mode)) {
+        xsink->raiseException("ZIP-ERROR", "failed to add file '%s': it is not a regular file", path);
+        return -1;
+    }
+    return zip_can_read_opened(fd.get(), path, xsink) ? fd.release() : -1;
+}
+
+//! Adds an open file or directory
+/** As mz_zip_writer_add_file(), but it can be stopped, and all information is that of the open file. The entry has
+    exactly the size that is given: what is added to the file meanwhile is not read, and it is an error if it gets
+    shorter.
+
+    @param fd the file or directory
+    @param st the information about it
+    @param name the name of the entry; slashes at its start are left out
+    @param path its path, for messages
+    @param file_info has the options for the entry
+
+    @return a minizip error code; an exception can be raised, too
+*/
+static int32_t zip_add_opened(void* writer, int fd, const struct stat& st, const char* name, const char* path,
+                              mz_zip_file file_info, ZipCounter& counter, ExceptionSink* xsink) {
+    const bool is_dir = S_ISDIR(st.st_mode);
+    file_info.version_madeby = MZ_VERSION_MADEBY;
+    file_info.flag = MZ_ZIP_FLAG_UTF8;
+    file_info.filename = name + strspn(name, "/\\");
+    file_info.uncompressed_size = is_dir ? 0 : st.st_size;
+    file_info.modified_date = st.st_mtime;
+    file_info.accessed_date = st.st_atime;
+    // the high bytes are the mode, the low byte always has DOS attributes
+    uint32_t dos_attributes = 0;
+    if (mz_zip_attrib_convert(MZ_HOST_SYSTEM(file_info.version_madeby), st.st_mode, MZ_HOST_SYSTEM_MSDOS,
+            &dos_attributes) == MZ_OK) {
+        file_info.external_fa = dos_attributes;
+    }
+    file_info.external_fa |= (uint32_t)st.st_mode << 16;
+    if (is_dir) {
+        return mz_zip_writer_add_info(writer, nullptr, nullptr, &file_info);
+    }
+
+    struct Source {
+        int fd;
+        int64 left;
+        const char* path;
+        ZipCounter& counter;
+        ExceptionSink* xsink;
+    } source{fd, (int64)st.st_size, path, counter, xsink};
+    auto read_chunk = [](void* stream, void* dest, int32_t size) -> int32_t {
+        auto& src = *static_cast<Source*>(stream);
+        size = (int32_t)std::min<int64>(size, src.left);
+        if (!size) {
+            return 0;
+        }
+        ssize_t rc;
+        do {
+            rc = read(src.fd, dest, size);
+        } while (rc < 0 && errno == EINTR);
+        if (rc < 0) {
+            src.xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to read '%s'", src.path);
+            return MZ_READ_ERROR;
+        }
+        if (!rc) {
+            src.xsink->raiseException("ZIP-ERROR", "failed to read '%s': the file got shorter while it was added",
+                src.path);
+            return MZ_READ_ERROR;
+        }
+        src.left -= rc;
+        return src.counter.addWork(rc, src.xsink) ? MZ_INTERNAL_ERROR : (int32_t)rc;
+    };
+    return mz_zip_writer_add_info(writer, &source, read_chunk, &file_info);
+}
+
 void QoreZipFile::add(const char* name, const BinaryNode* data, const QoreHashNode* opts, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker lock(rwlock);
 
@@ -1279,7 +1615,8 @@ void QoreZipFile::add(const char* name, const BinaryNode* data, const QoreHashNo
     addUnlocked(name, data, opts, xsink);
 }
 
-void QoreZipFile::addUnlocked(const char* name, const BinaryNode* data, const QoreHashNode* opts, ExceptionSink* xsink) {
+void QoreZipFile::addUnlocked(const char* name, const BinaryNode* data, const QoreHashNode* opts,
+                              ExceptionSink* xsink) {
     // Check for interrupt before adding entry
     if (qore_check_cancel(xsink, "adding entry to ZIP archive")) {
         return;
@@ -1312,8 +1649,11 @@ void QoreZipFile::addUnlocked(const char* name, const BinaryNode* data, const Qo
     mz_zip_writer_set_compress_method(writer, compression_method);
     mz_zip_writer_set_compress_level(writer, compression_level);
 
-    int32_t err = zip_write_data(writer, data, &file_info);
-    if (err != MZ_OK && !raiseMemory(xsink)) {
+    WriteGuard guard(*this);
+    int32_t err = zip_write_data(writer, data, &file_info, xsink);
+    if (err == MZ_OK) {
+        guard.keep();
+    } else if (!*xsink && !raiseMemory(xsink)) {
         xsink->raiseException("ZIP-ERROR", "failed to add entry '%s': error %d", name, err);
     }
 }
@@ -1345,33 +1685,42 @@ void QoreZipFile::addFile(const char* name, const char* filepath, const QoreHash
         return;
     }
 
-    // Check filesystem sandbox access before reading source file
-    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
-    if (smh && !smh->checkFilesystemAccess(filepath, QSEC_READ, xsink)) {
-        return;
-    }
-
-    // Check for interrupt before file I/O
-    if (qore_check_cancel(xsink, "adding file to ZIP archive")) {
-        return;
-    }
-
     int16_t compression_method, compression_level;
     std::string entry_password, comment;
     int64 modified_time;
     int encryption_method;
     parseAddOptions(opts, compression_method, compression_level, entry_password, comment, modified_time,
                      encryption_method, xsink);
+    if (*xsink) {
+        return;
+    }
 
-    // Writer-level only — mz_zip_writer_add_file builds its own mz_zip_file internally
-    applyEncryption(writer, entry_password, encryption_method, nullptr);
+    ZipCounter counter(getLimits(), INT64_MAX, "adding file to ZIP archive");
+    struct stat st;
+    ZipFdHolder fd(zip_open_source(filepath, st, xsink));
+    if (fd.get() < 0) {
+        return;
+    }
+    if (isArchive(st)) {
+        xsink->raiseException("ZIP-ERROR", "failed to add file '%s' as '%s': it is the archive itself", filepath,
+            name);
+        return;
+    }
+    if (counter.addBytes(st.st_size, filepath, xsink)) {
+        return;
+    }
 
+    mz_zip_file file_info = {};
+    file_info.compression_method = compression_method;
+    applyEncryption(writer, entry_password, encryption_method, &file_info);
     mz_zip_writer_set_compress_method(writer, compression_method);
     mz_zip_writer_set_compress_level(writer, compression_level);
 
-    // Use add_file instead of add_path
-    int32_t err = mz_zip_writer_add_file(writer, filepath, name);
-    if (err != MZ_OK && !raiseMemory(xsink)) {
+    WriteGuard guard(*this);
+    int32_t err = zip_add_opened(writer, fd.get(), st, name, filepath, file_info, counter, xsink);
+    if (err == MZ_OK) {
+        guard.keep();
+    } else if (!*xsink && !raiseMemory(xsink)) {
         xsink->raiseException("ZIP-ERROR", "failed to add file '%s' as '%s': error %d", filepath, name, err);
     }
 }
@@ -1399,6 +1748,7 @@ void QoreZipFile::addDirectory(const char* name, ExceptionSink* xsink) {
     file_info.compressed_size = 0;
 
     // Use entry API for directories
+    WriteGuard guard(*this);
     int32_t err = mz_zip_writer_entry_open(writer, &file_info);
     if (err != MZ_OK) {
         if (!raiseMemory(xsink)) {
@@ -1408,7 +1758,9 @@ void QoreZipFile::addDirectory(const char* name, ExceptionSink* xsink) {
     }
 
     err = mz_zip_writer_entry_close(writer);
-    if (err != MZ_OK && !raiseMemory(xsink)) {
+    if (err >= 0) {
+        guard.keep();
+    } else if (!raiseMemory(xsink)) {
         xsink->raiseException("ZIP-ERROR", "failed to close directory entry '%s': error %d", name, err);
     }
 }
@@ -1484,34 +1836,6 @@ private:
     //! the new file; it stays open for its permissions
     int fd = -1;
     bool created = false;
-};
-
-//! A file descriptor that is closed with the object
-class ZipFdHolder {
-public:
-    DLLLOCAL explicit ZipFdHolder(int fd = -1) : fd(fd) {
-    }
-
-    ZipFdHolder(const ZipFdHolder&) = delete;
-    ZipFdHolder& operator=(const ZipFdHolder&) = delete;
-
-    DLLLOCAL ~ZipFdHolder() {
-        reset();
-    }
-
-    DLLLOCAL int get() const {
-        return fd;
-    }
-
-    //! Closes the descriptor, and takes another one; returns what close() returned
-    DLLLOCAL int reset(int nfd = -1) {
-        int rc = fd >= 0 ? close(fd) : 0;
-        fd = nfd;
-        return rc;
-    }
-
-private:
-    int fd;
 };
 
 //! What an entry is
@@ -2429,6 +2753,7 @@ void QoreZipFile::addSymlink(const char* name, const char* target, ExceptionSink
     file_info.external_fa = (0120777 << 16);
     file_info.version_madeby = (3 << 8);  // Unix
 
+    WriteGuard guard(*this);
     int32_t err = mz_zip_writer_entry_open(writer, &file_info);
     if (err != MZ_OK) {
         if (!raiseMemory(xsink)) {
@@ -2443,7 +2768,9 @@ void QoreZipFile::addSymlink(const char* name, const char* target, ExceptionSink
     if (err >= 0) {
         err = close_err;
     }
-    if (err < 0 && !raiseMemory(xsink)) {
+    if (err >= 0) {
+        guard.keep();
+    } else if (!raiseMemory(xsink)) {
         xsink->raiseException("ZIP-ERROR", "failed to write symlink target for '%s': error %d", name, err);
     }
 }
@@ -2614,19 +2941,103 @@ QoreListNode* QoreZipFile::extractEntries(const char* destPath, const QoreListNo
     return extracted.release();
 }
 
+//! A file or directory that addPath() has found
+struct ZipFoundPath {
+    //! a directory has a slash at its end
+    std::string path;
+    //! where the name in its directory starts
+    size_t name;
+    //! the number of directories below the first one that it is in
+    size_t depth;
+    dev_t dev;
+    ino_t ino;
+    //! -1 for a directory
+    int64 size;
+
+    //! Returns the name without slashes at its end
+    DLLLOCAL std::string getName() const {
+        size_t end = path.find_last_not_of('/');
+        return end == std::string::npos || end < name ? path.substr(name, 1) : path.substr(name, end + 1 - name);
+    }
+
+    DLLLOCAL bool isSame(const struct stat& st) const {
+        return st.st_dev == dev && st.st_ino == ino && (size < 0 ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
+    }
+};
+
+//! Goes from directory to directory by their descriptors, so that no part of a path is looked up twice
+/** Another thread or process can replace a directory with a link meanwhile. Each directory is opened in the one that it
+    was found in, and the way back is checked, too. One descriptor is open at a time, beside the one for the start, as a
+    tree can be deeper than the number of files that a process can open.
+
+    The paths must be given in the order in which they were found: each directory before what it contains.
+*/
+class ZipPathWalker {
+public:
+    static constexpr int Directory = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+
+    //! Sets the directory of the paths with a depth of 0; without it, this is the current one
+    DLLLOCAL void setStart(int fd) {
+        start.reset(fd);
+    }
+
+    //! Goes to the directory of a path
+    /** @return its descriptor, which stays with this object, or -1 for an exception
+    */
+    DLLLOCAL int goTo(const ZipFoundPath& path, ExceptionSink* xsink) {
+        while (dirs.size() > path.depth) {
+            dirs.pop_back();
+            if (dirs.empty()) {
+                break;
+            }
+            dir.reset(openat(dir.get(), "..", Directory));
+            struct stat st;
+            if (dir.get() < 0 || fstat(dir.get(), &st) || st.st_dev != dirs.back().first
+                || st.st_ino != dirs.back().second) {
+                raiseReplaced(path.path, xsink);
+                return -1;
+            }
+        }
+        assert(dirs.size() == path.depth);
+        return !dirs.empty() ? dir.get() : start.get() >= 0 ? start.get() : AT_FDCWD;
+    }
+
+    //! Goes into a directory; takes its descriptor
+    DLLLOCAL void enter(ZipFdHolder& fd, const struct stat& st) {
+        dir.reset(fd.release());
+        dirs.emplace_back(st.st_dev, st.st_ino);
+    }
+
+    DLLLOCAL static void raiseReplaced(const std::string& path, ExceptionSink* xsink) {
+        xsink->raiseException("ZIP-ERROR", "failed to add path '%s': it was replaced or moved", path.c_str());
+    }
+
+private:
+    ZipFdHolder start;
+    //! the current directory, if it is not the first one
+    ZipFdHolder dir;
+    //! what the directories on the way to it are
+    std::vector<std::pair<dev_t, ino_t>> dirs;
+};
+
 //! Puts the paths of what is in a directory into a list
-/** @param dir the path of the directory, with a slash at its end, or an empty string for the current one
+/** @param fd the directory
+    @param dir its path, with a slash at its end, or an empty string for the current one
+    @param depth the depth of what is in it
     @param pattern if not nullptr, only names that match it
 
     @return 0 for OK, -1 for an exception
 */
-static int zip_read_dir(const std::string& dir, const char* pattern, std::vector<std::string>& paths,
-                        ZipCounter& counter, ExceptionSink* xsink) {
-    std::unique_ptr<DIR, int (*)(DIR*)> d(opendir(dir.empty() ? "." : dir.c_str()), &closedir);
+static int zip_read_dir(int fd, const std::string& dir, size_t depth, const GlobPattern* pattern,
+                        std::vector<ZipFoundPath>& paths, ZipCounter& counter, ExceptionSink* xsink) {
+    ZipFdHolder copy(fcntl(fd, F_DUPFD_CLOEXEC, 0));
+    std::unique_ptr<DIR, int (*)(DIR*)> d(copy.get() < 0 ? nullptr : fdopendir(copy.get()), &closedir);
     if (!d) {
         xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to add directory '%s'", dir.c_str());
         return -1;
     }
+    copy.release();
+    size_t seen = 0;
     while (true) {
         errno = 0;
         const struct dirent* entry = readdir(d.get());
@@ -2638,160 +3049,172 @@ static int zip_read_dir(const std::string& dir, const char* pattern, std::vector
             return 0;
         }
         const char* name = entry->d_name;
-        if (!strcmp(name, ".") || !strcmp(name, "..")
-            || (pattern && mz_path_compare_wc(name, pattern, 1) != MZ_OK)) {
+        if (!strcmp(name, ".") || !strcmp(name, "..")) {
             continue;
+        }
+        if (pattern) {
+            // names that do not match are not counted
+            if (!(++seen % 100) && counter.checkCancel(xsink)) {
+                return -1;
+            }
+            int rc = pattern->match(name, [&counter, xsink]() { return counter.checkCancel(xsink) != 0; });
+            if (rc < 0) {
+                return -1;
+            }
+            if (!rc) {
+                continue;
+            }
         }
         std::string path = dir + name;
         if (counter.addPath(path, path.c_str(), xsink)) {
             return -1;
         }
-        paths.push_back(std::move(path));
+        paths.push_back({std::move(path), dir.size(), depth, 0, 0, 0});
     }
 }
 
-//! Checks if the policy allows to read a path
-static bool zip_can_read(const std::string& path, ExceptionSink* xsink) {
-    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
-    return !smh || smh->checkFilesystemAccess(path.empty() ? "." : path.c_str(), QSEC_READ, xsink);
-}
-
 //! Finds the files and directories to add for a path; links are left out, and never followed
-/** The policy is asked for each of them, so that nothing is added if one is denied.
+/** The policy is asked for each of them, and their content is counted, so that nothing is added if one is denied or
+    a limit is reached.
 
+    @param archive returns true for the archive that they are added to, which is left out
     @param paths the result: each directory comes before what it contains
 
     @return 0 for OK, -1 for an exception
 */
-static int zip_find_paths(const char* path, std::vector<std::string>& paths, ZipCounter& counter,
-                          ExceptionSink* xsink) {
+template <class IsArchive>
+static int zip_find_paths(const char* path, ZipPathWalker& walker, std::vector<ZipFoundPath>& paths,
+                          ZipCounter& counter, IsArchive&& archive, ExceptionSink* xsink) {
     // the last one is the next one to look at
-    std::vector<std::string> todo;
+    std::vector<ZipFoundPath> todo;
     std::string where = path;
     struct stat st;
 
     if (strchr(path, '*') && lstat(path, &st)) {
         // a name with "*" that does not exist is a pattern for the names in its directory
         size_t pos = where.rfind('/');
-        std::string pattern = where.substr(pos == std::string::npos ? 0 : pos + 1);
+        const GlobPattern pattern(where.substr(pos == std::string::npos ? 0 : pos + 1));
         where.erase(pos == std::string::npos ? 0 : pos + 1);
-        if (!zip_can_read(where, xsink) || zip_read_dir(where, pattern.c_str(), todo, counter, xsink)) {
+        if (!zip_can_read(where, xsink)) {
+            return -1;
+        }
+        // links on the way to it are followed
+        int fd = open(where.empty() ? "." : where.c_str(), ZipPathWalker::Directory & ~O_NOFOLLOW);
+        if (fd < 0) {
+            xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to add directory '%s'", where.c_str());
+            return -1;
+        }
+        walker.setStart(fd);
+        if (!zip_can_read_opened(fd, where.c_str(), xsink)) {
+            return -1;
+        }
+        if (zip_read_dir(fd, where, 0, &pattern, todo, counter, xsink)) {
             return -1;
         }
     } else {
         if (!zip_can_read(where, xsink) || counter.addPath(where, path, xsink)) {
             return -1;
         }
-        todo.push_back(std::move(where));
+        todo.push_back({std::move(where), 0, 0, 0, 0, 0});
     }
 
     while (!todo.empty()) {
-        where = std::move(todo.back());
+        ZipFoundPath found = std::move(todo.back());
         todo.pop_back();
-        if (lstat(where.c_str(), &st)) {
-            xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to add path '%s'", where.c_str());
+        const std::string name = found.getName();
+        int parent = walker.goTo(found, xsink);
+        if (parent == -1) {
             return -1;
         }
-        if (S_ISLNK(st.st_mode)) {
+        // the system does not see how long the path is, as it only gets the name
+        errno = ENAMETOOLONG;
+        if (found.path.size() >= PATH_MAX || fstatat(parent, name.c_str(), &st, AT_SYMLINK_NOFOLLOW)) {
+            xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to add path '%s'", found.path.c_str());
+            return -1;
+        }
+        if (S_ISLNK(st.st_mode) || archive(st)) {
             continue;
         }
-        if (!zip_can_read(where, xsink)) {
+        if (!zip_can_read(found.path, xsink)) {
             return -1;
         }
-        bool is_dir = S_ISDIR(st.st_mode);
-        if (!is_dir && !S_ISREG(st.st_mode)) {
+        if (!S_ISDIR(st.st_mode) && (!S_ISREG(st.st_mode) || found.path.back() == '/')) {
             xsink->raiseException("ZIP-ERROR", "failed to add path '%s': it is not a file or directory",
-                where.c_str());
+                found.path.c_str());
             return -1;
         }
-        if (is_dir) {
-            if (where.back() != '/') {
-                where += '/';
-            }
-            if (zip_read_dir(where, nullptr, todo, counter, xsink)) {
+        if (S_ISREG(st.st_mode)) {
+            found.dev = st.st_dev;
+            found.ino = st.st_ino;
+            found.size = st.st_size;
+            if (counter.addBytes(found.size, found.path.c_str(), xsink)) {
                 return -1;
             }
+            paths.push_back(std::move(found));
+            continue;
         }
-        // a directory has a slash at its end here
-        paths.push_back(std::move(where));
+        found.size = -1;
+        if (found.path.back() != '/') {
+            found.path += '/';
+        }
+        ZipFdHolder fd(openat(parent, name.c_str(), ZipPathWalker::Directory));
+        if (fd.get() < 0 || fstat(fd.get(), &st)) {
+            xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to add directory '%s'", found.path.c_str());
+            return -1;
+        }
+        // from here on, it is this directory
+        found.dev = st.st_dev;
+        found.ino = st.st_ino;
+        if (!zip_can_read_opened(fd.get(), found.path.c_str(), xsink)) {
+            return -1;
+        }
+        if (zip_read_dir(fd.get(), found.path, found.depth + 1, nullptr, todo, counter, xsink)) {
+            return -1;
+        }
+        walker.enter(fd, st);
+        paths.push_back(std::move(found));
     }
     return 0;
 }
 
-//! Adds a file or directory with its path as the name
-/** As mz_zip_writer_add_file(), but it can be stopped, what it reads is counted, and all information is that of the
-    object that was opened
-
-    @param path the path; a slash at its end means a directory
-    @param file_info has the options for the entry
+//! Adds a file or directory that was found with its path as the name
+/** @param file_info has the options for the entry
 
     @return a minizip error code; an exception can be raised, too
 */
-static int32_t zip_add_file(void* writer, const std::string& path, mz_zip_file file_info, ZipCounter& counter,
-                            ExceptionSink* xsink) {
-    const bool is_dir = path.back() == '/';
-    // without the slash, so that a link is not followed
-    std::string name = path;
-    while (name.size() > 1 && name.back() == '/') {
-        name.pop_back();
-    }
-    if (!zip_can_read(name, xsink)) {
+static int32_t zip_add_found(void* writer, const ZipFoundPath& found, ZipPathWalker& walker,
+                             const mz_zip_file& file_info, ZipCounter& counter, ExceptionSink* xsink) {
+    int parent = walker.goTo(found, xsink);
+    if (parent == -1) {
         return MZ_OPEN_ERROR;
     }
     // it does not wait if it is a pipe now
-    ZipFdHolder fd(open(name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    ZipFdHolder fd(openat(parent, found.getName().c_str(),
+        found.size < 0 ? ZipPathWalker::Directory : O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     struct stat st;
     if (fd.get() < 0 || fstat(fd.get(), &st)) {
-        xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to add path '%s'", name.c_str());
+        xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to add path '%s'", found.path.c_str());
         return MZ_OPEN_ERROR;
     }
-    if (is_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) {
-        xsink->raiseException("ZIP-ERROR", "failed to add path '%s': it was replaced", name.c_str());
+    if (!found.isSame(st)) {
+        ZipPathWalker::raiseReplaced(found.path, xsink);
         return MZ_OPEN_ERROR;
     }
-
-    // entries never start with a slash
-    size_t start = path.find_first_not_of("/\\");
-    if (start == std::string::npos) {
-        // "/" itself has no name
-        return MZ_OK;
+    if (!zip_can_read_opened(fd.get(), found.path.c_str(), xsink)) {
+        return MZ_OPEN_ERROR;
     }
-    file_info.version_madeby = MZ_VERSION_MADEBY;
-    file_info.flag = MZ_ZIP_FLAG_UTF8;
-    file_info.filename = path.c_str() + start;
-    file_info.uncompressed_size = is_dir ? 0 : st.st_size;
-    file_info.modified_date = st.st_mtime;
-    file_info.accessed_date = st.st_atime;
-    // the high bytes are the mode, the low byte always has DOS attributes
-    uint32_t dos_attributes = 0;
-    if (mz_zip_attrib_convert(MZ_HOST_SYSTEM(file_info.version_madeby), st.st_mode, MZ_HOST_SYSTEM_MSDOS,
-            &dos_attributes) == MZ_OK) {
-        file_info.external_fa = dos_attributes;
+    // it can be longer now
+    if (found.size >= 0 && st.st_size > found.size
+        && counter.addBytes(st.st_size - found.size, found.path.c_str(), xsink)) {
+        return MZ_OPEN_ERROR;
     }
-    file_info.external_fa |= (uint32_t)st.st_mode << 16;
-    if (is_dir) {
-        return mz_zip_writer_add_info(writer, nullptr, nullptr, &file_info);
+    // "/" itself has no name
+    int32_t err = found.path.find_first_not_of("/\\") == std::string::npos ? MZ_OK
+        : zip_add_opened(writer, fd.get(), st, found.path.c_str(), found.path.c_str(), file_info, counter, xsink);
+    if (err == MZ_OK && found.size < 0) {
+        walker.enter(fd, st);
     }
-
-    struct Source {
-        int fd;
-        const char* name;
-        ZipCounter& counter;
-        ExceptionSink* xsink;
-    } source{fd.get(), name.c_str(), counter, xsink};
-    auto read_chunk = [](void* stream, void* dest, int32_t size) -> int32_t {
-        auto& src = *static_cast<Source*>(stream);
-        ssize_t rc;
-        do {
-            rc = read(src.fd, dest, size);
-        } while (rc < 0 && errno == EINTR);
-        if (rc < 0) {
-            src.xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to read '%s'", src.name);
-            return MZ_READ_ERROR;
-        }
-        return rc && src.counter.addBytes(rc, src.name, src.xsink) ? MZ_INTERNAL_ERROR : (int32_t)rc;
-    };
-    return mz_zip_writer_add_info(writer, &source, read_chunk, &file_info);
+    return err;
 }
 
 void QoreZipFile::addPath(const char* path, const char* root_path, const QoreHashNode* opts, ExceptionSink* xsink) {
@@ -2808,10 +3231,12 @@ void QoreZipFile::addPath(const char* path, const char* root_path, const QoreHas
     parseAddOptions(opts, compression_method, compression_level, entry_password, comment, modified_time,
                      encryption_method, xsink);
 
-    // everything is checked before anything is added; there is no archive to compare the size with
+    // everything is checked and counted before anything is added; there is no archive to compare the size with
     ZipCounter counter(getLimits(), INT64_MAX, "adding path to ZIP archive");
-    std::vector<std::string> paths;
-    if (*xsink || zip_find_paths(path, paths, counter, xsink)) {
+    ZipPathWalker walker;
+    std::vector<ZipFoundPath> paths;
+    if (*xsink || zip_find_paths(path, walker, paths, counter,
+            [this](const struct stat& st) { return isArchive(st); }, xsink)) {
         return;
     }
 
@@ -2821,23 +3246,26 @@ void QoreZipFile::addPath(const char* path, const char* root_path, const QoreHas
     mz_zip_writer_set_compress_method(writer, compression_method);
     mz_zip_writer_set_compress_level(writer, compression_level);
 
+    // all or nothing
+    WriteGuard guard(*this);
     size_t count = 0;
-    for (const std::string& file : paths) {
-        if (!(count++ % 100) && qore_check_cancel(xsink, "adding path to ZIP archive")) {
+    for (const ZipFoundPath& found : paths) {
+        if (!(count++ % 100) && counter.checkCancel(xsink)) {
             return;
         }
-        int32_t err = zip_add_file(writer, file, file_info, counter, xsink);
+        int32_t err = zip_add_found(writer, found, walker, file_info, counter, xsink);
         if (*xsink) {
             return;
         }
         if (err != MZ_OK) {
             if (!raiseMemory(xsink)) {
                 xsink->raiseException("ZIP-ERROR", "failed to add path '%s': cannot add '%s': error %d", path,
-                    file.c_str(), err);
+                    found.path.c_str(), err);
             }
             return;
         }
     }
+    guard.keep();
 }
 
 void QoreZipFile::extractEntry(const char* name, const char* destPath, ExceptionSink* xsink) {
@@ -3078,10 +3506,12 @@ QoreHashNode* QoreZipFile::replaceEntries(const char* archive_path, const QoreHa
                 if (counter.addBytes(rep_data->size(), entry_name.c_str(), xsink)) {
                     break;
                 }
-                int32_t add_err = zip_write_data(dst_writer, rep_data, &new_info);
+                int32_t add_err = zip_write_data(dst_writer, rep_data, &new_info, xsink);
                 if (add_err != MZ_OK) {
-                    xsink->raiseException("ZIP-ERROR", "failed to write replacement for '%s': error %d",
-                                          entry_name.c_str(), add_err);
+                    if (!*xsink) {
+                        xsink->raiseException("ZIP-ERROR", "failed to write replacement for '%s': error %d",
+                                              entry_name.c_str(), add_err);
+                    }
                     break;
                 }
                 ++replaced_count;

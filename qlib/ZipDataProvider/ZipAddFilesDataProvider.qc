@@ -75,7 +75,7 @@ public class ZipAddFilesDataProvider inherits ZipDataProviderBase {
         @debug(log(LoggerLevel::DEBUG, "doRequestImpl: adding %d entries to %y", request.entries.size(),
             request.archive_path));
 
-        ZipFile zip(request.archive_path, "a");
+        ZipFile zip = openArchive("a", request.archive_path);
 
         int entries_added = 0;
         foreach hash<auto> entry in (request.entries) {

@@ -166,10 +166,14 @@ int ZipCounter::addBytes(int64 size, const char* entry, ExceptionSink* xsink) {
     if (bytes > RatioFrom && (bytes - 1) / limits.max_ratio >= archive_size) {
         return raise("max_ratio", limits.max_ratio, entry, "the archive unpacks to too much data for its size", xsink);
     }
+    return addWork(size, xsink);
+}
+
+int ZipCounter::addWork(int64 size, ExceptionSink* xsink) {
     unchecked += size;
     if (unchecked < CheckSize) {
         return 0;
     }
     unchecked = 0;
-    return qore_check_cancel(xsink, action) ? -1 : 0;
+    return checkCancel(xsink);
 }

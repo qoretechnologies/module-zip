@@ -75,7 +75,7 @@ public class ZipAddPathDataProvider inherits ZipDataProviderBase {
         @debug(log(LoggerLevel::DEBUG, "doRequestImpl: adding path %y to archive %y",
             request.source_path, request.archive_path));
 
-        ZipFile zip(request.archive_path, "a");
+        ZipFile zip = openArchive("a", request.archive_path);
 
         hash<ZipAddOptions> add_opts();
         if (request.compression_method) {

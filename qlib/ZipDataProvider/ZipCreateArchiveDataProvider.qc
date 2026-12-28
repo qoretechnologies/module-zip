@@ -75,12 +75,7 @@ public class ZipCreateArchiveDataProvider inherits ZipDataProviderBase {
         zip_check_caller_entry_paths("entries", request.entries);
         @debug(log(LoggerLevel::DEBUG, "doRequestImpl: creating archive with %d entries", request.entries.size()));
 
-        ZipFile zip;
-        if (request.output_path) {
-            zip = new ZipFile(request.output_path, "w");
-        } else {
-            zip = new ZipFile(limits);
-        }
+        ZipFile zip = openArchive("w", request.output_path);
 
         if (request.comment) {
             zip.setComment(request.comment);

@@ -100,6 +100,7 @@ hardlink -t -O %{buildroot}%{_docdir}/%{name}-doc
 . %{_rpmconfigdir}/qore/module-env.sh
 QORE_MINIZIP_SOURCE_DIR="$PWD/minizip-ng-4.2.2" \
   python3 -B -W error -m unittest discover -s test -p test_minizip_memory.py -v
+python3 -B -W error -m unittest discover -s test -p test_glob_pattern.py -v
 python3 -B -W error test/test_zstd_discovery.py -v
 python3 -B -W error test/test_uninstall.py -v
 for test in test/*.qtest; do

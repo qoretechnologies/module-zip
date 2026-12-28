@@ -17,7 +17,17 @@
       with <tt>.qore-zip-</tt>, and it stays there if the process is killed
     - @ref Qore::Zip::ZipFile::addPath() asks the policy of a sandboxed program for each file and directory below the
       path, and adds nothing if one is denied. It has the same limits as the calls that read archives, ends when its
-      thread is cancelled, and refuses pipes and devices; the paths can be as long as the system allows
+      thread is cancelled, refuses pipes and devices, and leaves out the archive itself; the paths can be as long as the
+      system allows. Patterns also know \c "?", sets such as \c "[a-z]" and backslashes, and upper and lower case are
+      different
+    - @ref Qore::Zip::ZipFile::addFile() has the limit \c max_total_size, ends when its thread is cancelled, and only adds
+      regular files; for a symbolic link, the policy of a sandboxed program is asked for the file that it leads to
+    - an entry has exactly the size that the file has when it is opened, also if the file grows meanwhile
+    - an archive is as it was before a call for writing that failed. Before, an entry with a part of the content could
+      stay in it
+    - a password is only used for the call that has it: directories and symbolic links that are added after an encrypted
+      entry are not encrypted
+    - the limits of a provider of the \c ZipDataProvider module hold for its actions that write archives, too
     - all calls that read archives end when their thread is cancelled, also while they skip or copy entries
     - \c qzip has the option <tt>--limit</tt>
 

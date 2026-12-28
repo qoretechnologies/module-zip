@@ -73,7 +73,7 @@ public class ZipCompressDataDataProvider inherits ZipDataProviderBase {
         zip_check_caller_location("output_location", request.output_location);
         @debug(log(LoggerLevel::DEBUG, "doRequestImpl: compressing %d entries", request.entries.size()));
 
-        ZipFile zip(limits);
+        ZipFile zip = openArchive("w");
 
         foreach hash<auto> entry in (request.entries) {
             hash<ZipAddOptions> add_opts();

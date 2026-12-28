@@ -79,14 +79,8 @@ public class ZipVerifyArchiveDataProvider inherits ZipDataProviderBase {
             archive_data = FileLocationHandler::getBinaryFileFromLocation(request.location);
         }
 
-        ZipFile zip;
-        if (request.input_path) {
-            zip = new ZipFile(request.input_path, "r", request.recover, limits);
-        } else if (archive_data) {
-            zip = new ZipFile(archive_data, request.recover, limits);
-        } else {
-            throw "ZIP-ERROR", "one of 'input_path', 'data', or 'location' must be provided";
-        }
+        ZipFile zip = openArchive("r", request.input_path, archive_data, request.recover,
+            "one of 'input_path', 'data', or 'location' must be provided");
 
         hash<ZipExtractOptions> verify_opts();
         if (request.password) {

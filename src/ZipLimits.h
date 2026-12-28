@@ -102,6 +102,14 @@ public:
     //! Counts bytes that were unpacked or copied
     DLLLOCAL int addBytes(int64 size, const char* entry, ExceptionSink* xsink);
 
+    //! Counts bytes that were read and that addBytes() has counted already, to end the call if it is cancelled
+    DLLLOCAL int addWork(int64 size, ExceptionSink* xsink);
+
+    //! Ends the call if it is cancelled
+    DLLLOCAL int checkCancel(ExceptionSink* xsink) const {
+        return qore_check_cancel(xsink, action) ? -1 : 0;
+    }
+
     //! Notes a file, directory or link that was made and stays there also if the call ends with an error
     DLLLOCAL void addWritten(const std::string& path) {
         written.push_back(path);

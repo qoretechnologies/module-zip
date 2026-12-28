@@ -451,7 +451,7 @@ ZipFile::destructor() {
     not finished or an extraction is running.
 
     @throw ZIP-ERROR error closing the archive, for example if its end cannot be written; the archive is not complete
-        then
+        then. This is also so when a call for writing failed, and what it had written could not be taken back
     @throw ZIP-ERROR a stream of the archive is not finished: a @ref ZipOutputStream that was not closed, a
         @ref ZipInputStream that was not read to its end, or a callback of an extraction that runs; the archive stays
         open in this case
@@ -583,7 +583,10 @@ hash<ZipEntryInfo> ZipFile::getEntry(string name) [flags=NAMED_ARGS] {
     @param data the binary data to add
     @param opts optional @ref Qore::Zip::ZipAddOptions for compression and encryption settings
 
+    If the call fails or is cancelled, the archive is as it was before.
+
     @throw ZIP-ERROR error adding entry or archive not open for writing
+    @throw ZIP-LIMIT-ERROR an archive in memory would be larger than \c max_memory_size; see @ref ziplimits
 */
 nothing ZipFile::add(string name, binary data, *hash<ZipAddOptions> opts) {
     zf->add(name->c_str(), data, opts, xsink);
@@ -595,18 +598,29 @@ nothing ZipFile::add(string name, binary data, *hash<ZipAddOptions> opts) {
     @param encoding the character encoding to use (default: UTF-8)
     @param opts optional @ref Qore::Zip::ZipAddOptions for compression and encryption settings
 
+    If the call fails or is cancelled, the archive is as it was before.
+
     @throw ZIP-ERROR error adding entry or archive not open for writing
+    @throw ZIP-LIMIT-ERROR an archive in memory would be larger than \c max_memory_size; see @ref ziplimits
 */
 nothing ZipFile::addText(string name, string text, *string encoding, *hash<ZipAddOptions> opts) {
     zf->addText(name->c_str(), text, encoding ? encoding->c_str() : nullptr, opts, xsink);
 }
 
 //! Adds a file from the filesystem to the archive
-/** @param name the name for the entry in the archive
+/** If \a filepath is a symbolic link, the file that it leads to is added; the policy of a sandboxed program must allow
+    to read this file. Only regular files can be added, and not the archive itself.
+
+    The entry has the size that the file has when it is opened: what is added to the file meanwhile is not read, and it
+    is an error if the file gets shorter. The size counts for \c max_total_size before anything is written; see
+    @ref ziplimits. If the call fails or is cancelled, the archive is as it was before.
+
+    @param name the name for the entry in the archive; slashes at its start are left out
     @param filepath the path to the file on the filesystem
     @param opts optional @ref Qore::Zip::ZipAddOptions for compression and encryption settings
 
     @throw ZIP-ERROR error adding file or archive not open for writing
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 */
 nothing ZipFile::addFile(string name, string filepath, *hash<ZipAddOptions> opts) [dom=FILESYSTEM] {
     zf->addFile(name->c_str(), filepath->c_str(), opts, xsink);
@@ -721,16 +735,23 @@ nothing ZipFile::extractEntry(string name, string destPath) [dom=FILESYSTEM] {
 }
 
 //! Recursively adds a file or directory to the archive
-/** The names of the entries are the paths, without a slash at the start. A \c "*" in the last name of a path that does
-    not exist matches the names in its directory.
+/** The names of the entries are the paths, without a slash at the start. If the last name of a path has a \c "*" and
+    does not exist, it is a pattern for the names in its directory. The whole name must match: \c "*" is any text,
+    \c "?" any character, \c "[abc]" one of these characters, \c "[a-z]" one of a range, \c "[[:digit:]]" one of a
+    class, and \c "[!abc]" one that is none of them; a backslash takes the special meaning from the character after it.
+    Upper and lower case are different. These are the patterns of the tar module as well.
 
-    Symbolic links are left out and never followed, also if \a path itself is one. All files and directories are found
-    and checked before the first one is added: if the policy of a sandboxed program denies one of them, or if there is
-    something else, such as a pipe or a device, an exception is raised and nothing is added. The policy is asked again
-    when each of them is opened.
+    Symbolic links are left out and never followed, also if \a path itself is one; so is the archive itself. All files
+    and directories are found, checked and counted before the first one is added: if the policy of a sandboxed program
+    denies one of them, if a limit is reached, or if there is something else, such as a pipe or a device, an exception
+    is raised. The policy is asked again when each of them is opened, and it is an error if one was replaced or moved
+    since then.
+
+    Each entry has the size that the file has when it is opened: what is added to the file meanwhile is not read, and
+    it is an error if the file gets shorter. If the call fails or is cancelled, the archive is as it was before.
 
     What is found counts for \c max_entries, the paths for \c max_memory_size, and the content for \c max_total_size;
-    see @ref ziplimits.
+    names that do not match a pattern are not counted. See @ref ziplimits.
 
     @param path the filesystem path to add (file or directory)
     @param root_path the base path for computing relative entry names; if not provided, the parent
@@ -738,6 +759,7 @@ nothing ZipFile::extractEntry(string name, string destPath) [dom=FILESYSTEM] {
     @param opts optional @ref Qore::Zip::ZipAddOptions for compression and encryption settings
 
     @throw ZIP-ERROR error adding path or archive not open for writing
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 
     @par Example:
     @code{.py}

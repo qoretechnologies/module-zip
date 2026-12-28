@@ -5,13 +5,14 @@
     @tableofcontents
 
     An archive can be much smaller than its content, and several of its entries can use the same data. So each call
-    that reads an archive counts what it reads, and ends with \c ZIP-LIMIT-ERROR when a limit is reached.
+    that reads an archive counts what it reads, and ends with \c ZIP-LIMIT-ERROR when a limit is reached. So do the
+    calls that add files to an archive.
 
     |!Option|!Default|!What is counted
-    |\c max_entries|250000|the entries of an archive, and the directories that are made for their paths
+    |\c max_entries|250000|the entries of an archive, and the directories that are made for their paths; the files and directories that are found for a path to add
     |\c max_entry_size|1 GiB|the content of one entry that is returned in memory
     |\c max_memory_size|1 GiB|the content that a call returns in memory, and the names and other information of all entries that it returns or needs; also the size of a new archive in memory
-    |\c max_total_size|64 GiB|all data that a call unpacks or copies
+    |\c max_total_size|64 GiB|all data that a call unpacks or copies, or reads from files to add them
     |\c max_ratio|200|how many times larger than the whole archive the unpacked data can be; compared only when a call has unpacked more than 8 GiB, so it ends nothing below that
 
     @section ziplimits_set Setting Limits
@@ -28,7 +29,7 @@ zip.extractAll("/dest");
     @endcode
 
     The providers of the @ref zipdataproviderintro "ZipDataProvider" module have an option of the same name for each
-    limit; it is given when a provider is created, and the requests have none:
+    limit, which holds for reading and for writing; it is given when a provider is created, and the requests have none:
 
     @verbatim qdp 'zip{max_entries=1000}/archive/list' input_path=archive.zip
     @endverbatim
@@ -49,12 +50,17 @@ zip.extractAll("/dest");
       had when it was opened.
     - @ref Qore::Zip::ZipFile::diff() "ZipFile::diff()" counts the entries of each archive for itself, and all else
       for both together.
-    - A new archive in memory is counted while entries are added to it. When it reaches \c max_memory_size, it is not
-      complete and cannot be used.
+    - A new archive in memory is counted while entries are added to it. A call that would make it larger than
+      \c max_memory_size is refused, and the archive is as it was before this call.
+    - A @ref Qore::Zip::ZipOutputStream "ZipOutputStream" keeps its entry in memory until it is closed. This is counted
+      for an archive in memory; there is no limit for a stream of an archive file.
     - @ref Qore::Zip::ZipFile::replaceEntries() "ZipFile::replaceEntries()" copies unchanged entries as they are, so
       what counts is their size in the archive.
     - @ref Qore::Zip::ZipFile::addPath() "ZipFile::addPath()" counts what it finds for \c max_entries, also links that
       it leaves out, the paths for \c max_memory_size, and the content of the files for \c max_total_size.
+      @ref Qore::Zip::ZipFile::addFile() "ZipFile::addFile()" counts the content of its file for \c max_total_size.
+    - When links are extracted, the system can need up to 4096 steps to follow the target of each of them. They are
+      not counted, so the time for an archive with many links is only limited by \c max_entries.
     - The size of an archive in several parts is that of all parts.
     - A directory that an extraction makes counts for \c max_entries, also if it is an entry itself, and its path for
       \c max_memory_size. A path that is longer than the system allows is refused with \c ZIP-ERROR before anything is

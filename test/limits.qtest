@@ -434,8 +434,8 @@ public class ZipLimitsTest inherits QUnit::Test {
         reached("max_memory_size", 1000, NOTHING, "add", sub () {
             zip.add("a", binary(strmul("a", 2000)), <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
         });
-        reached("max_memory_size", 1000, NOTHING, "toData", sub () { zip.toData(); });
-        zip.setLimits(new ZipLimits());
+        # it is as it was before the call
+        assertEq(0, (new ZipFile(zip.toData())).count());
         assertThrows("ZIP-ERROR", "closed", sub () { zip.toData(); });
         # a limit that is raised in time counts
         zip = new ZipFile(limits("max_memory_size", 1000));
@@ -943,15 +943,13 @@ public class ZipLimitsTest inherits QUnit::Test {
             if (size > mib) {
                 assertEq(2, done, i.key);
             }
+            # the archive is as it was before the call that was refused, and can be used
             zip.setLimits(new ZipLimits());
-            if (i.key == "stream") {
-                # nothing of the entry was written, so the archive can still be used
-                assertEq(2, (new ZipFile(zip.toData())).count());
-                continue;
-            }
-            assertThrows("ZIP-ERROR", "not complete", sub () { zip.addDirectory("d"); });
-            assertThrows("ZIP-ERROR", "not complete", sub () { zip.toData(); });
-            zip.close();
+            zip.addDirectory("last");
+            zip = new ZipFile(zip.toData());
+            assertEq((map i.key == "addPath" ? (dir + "/part").substr(1) : i.key == "addDirectory" ? "e" + $1 + "/"
+                : "e" + $1, xrange(0, done)) + "last/", (map $1.name, zip.entries()), i.key);
+            assertEq((), (select zip.verify(<ZipExtractOptions>{"password": "secret"}), !$1.valid), i.key);
         }
         # so does what is there already
         ZipFile two(limits("max_memory_size", 1000));
@@ -1289,6 +1287,23 @@ public class ZipLimitsTest inherits QUnit::Test {
             assertEq(data, File::readBinaryFile(path), i.key);
             out = backquote(sprintf(cmd, "max_entries=1K"));
             assertNRegex("ERROR", out, i.key);
+            writeData(path, data);
+        }
+        # the commands that write archives
+        string file = dir + "/file";
+        writeData(file, strmul("f", 1000));
+        commands = {
+            "create": sprintf("%s/new.zip %s", dir, file),
+            "add": path + " " + file,
+            "add-path": path + " " + file,
+        };
+        foreach hash<auto> i in (commands.pairIterator()) {
+            string cmd = sprintf("qore %s %s -C --limit max_total_size=%%d %s 2>&1", qzip, i.key, i.value);
+            assertRegex("the limit 'max_total_size' is 999", backquote(sprintf(cmd, 999)), i.key);
+            string target = i.key == "create" ? dir + "/new.zip" : path;
+            int count = (new ZipFile(target)).count();
+            assertNRegex("ERROR", backquote(sprintf(cmd, 1000)), i.key);
+            assertEq(count + 1, (new ZipFile(target)).count(), i.key);
             writeData(path, data);
         }
         foreach string arg in (("max_entries", "max_entries=", "max_entries=x", "max_entries=-1", "max_other=1",

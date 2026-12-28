@@ -29,7 +29,9 @@
 
 #include "ZipLimits.h"
 
+#include <cstdio>
 #include <string>
+#include <sys/stat.h>
 #include <atomic>
 #include <cassert>
 #include <map>
@@ -147,6 +149,47 @@ private:
     }
 
     DLLLOCAL static int32_t write(void* ptr, const void* buf, int32_t size);
+};
+
+//! The stream of minizip that the writer of an archive file writes to: minizip's stream for a file cannot be cut
+struct ZipFileWriter {
+    //! minizip gets the object as a pointer to this member, so it is the first one
+    mz_stream stream;
+    FILE* file = nullptr;
+    //! what the file is
+    dev_t dev = 0;
+    ino_t ino = 0;
+    //! nothing more can be written
+    bool failed = false;
+
+    DLLLOCAL ZipFileWriter();
+
+    ZipFileWriter(const ZipFileWriter&) = delete;
+    ZipFileWriter& operator=(const ZipFileWriter&) = delete;
+
+    DLLLOCAL ~ZipFileWriter() {
+        if (file) {
+            fclose(file);
+        }
+    }
+
+    //! Ends the file at a position, and goes there; returns 0 for OK
+    DLLLOCAL int cut(int64 size);
+
+private:
+    DLLLOCAL static ZipFileWriter& get(void* ptr) {
+        return *static_cast<ZipFileWriter*>(ptr);
+    }
+
+    DLLLOCAL static int32_t open(void* ptr, const char* path, int32_t mode);
+    DLLLOCAL static int32_t close(void* ptr);
+};
+
+//! Where the end of a new archive is before a call writes to it
+struct ZipWritePosition {
+    int64 data = -1;
+    int64 directory = -1;
+    uint64_t entries = 0;
 };
 
 //! QoreZipFile - private data class for ZipFile Qore class
@@ -343,12 +386,65 @@ private:
     //! Raises an exception if an archive in memory has reached its limit; returns false if not
     DLLLOCAL bool raiseMemory(ExceptionSink* xsink) const;
 
+    //! Raises the exception for an archive whose end cannot be written
+    DLLLOCAL void raiseIncomplete(ExceptionSink* xsink) const;
+
+    //! Returns true if a file is the archive that is written
+    DLLLOCAL bool isArchive(const struct stat& st) const {
+        return !in_memory && st.st_dev == file_writer.dev && st.st_ino == file_writer.ino;
+    }
+
+    //! Closes and deletes the writer and its file
+    /** @return a minizip error code: the archive is not complete if it is not MZ_OK
+    */
+    DLLLOCAL int32_t closeWriter();
+
+    //! The writer writes to this stream
+    DLLLOCAL void* getOutput() {
+        return in_memory ? static_cast<void*>(&memory_writer) : split_stream;
+    }
+
+    //! Takes back all that was written to a new archive after a position; sets incomplete if it cannot
+    DLLLOCAL void goBack(const ZipWritePosition& pos);
+
+    //! Takes back what a call has written unless it was successful
+    /** An entry that was begun would be a valid one with a part of its content when the archive is closed
+    */
+    class WriteGuard {
+    public:
+        DLLLOCAL explicit WriteGuard(QoreZipFile& zip);
+
+        WriteGuard(const WriteGuard&) = delete;
+        WriteGuard& operator=(const WriteGuard&) = delete;
+
+        DLLLOCAL ~WriteGuard() {
+            if (!done) {
+                zip.goBack(pos);
+            }
+            // the writer only has a pointer to the password of the call
+            applyEncryption(zip.writer, std::string(), ZIP_EM_NONE, nullptr);
+        }
+
+        //! The call was successful
+        DLLLOCAL void keep() {
+            done = true;
+        }
+
+    private:
+        QoreZipFile& zip;
+        ZipWritePosition pos;
+        bool done = false;
+    };
+
     mutable QoreRWLock rwlock;          //!< Read-write lock for thread safety
     std::string filepath;
     ZipMode mode;
     void* reader;                        //!< mz_zip_reader handle
     void* writer;                        //!< mz_zip_writer handle
     void* mem_stream;                    //!< memory stream for in-memory archives
+    ZipFileWriter file_writer;           //!< what the writer of an archive file writes to
+    void* split_stream = nullptr;        //!< minizip's stream for archives in several parts, on file_writer
+    bool incomplete = false;             //!< a call failed, and what it had written could not be taken back
     ZipMemoryWriter memory_writer;       //!< what the writer of an in-memory archive writes to
     std::string password;
     std::string archive_comment;         //!< Archive comment storage for minizip writer lifetime
