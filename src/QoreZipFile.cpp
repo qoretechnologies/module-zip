@@ -160,6 +160,65 @@ QoreZipFile::QoreZipFile(const BinaryNode* data, const ZipLimitValues& limits, E
     }
 }
 
+ZipMemoryWriter::ZipMemoryWriter() {
+    static mz_stream_vtbl vtbl = {
+        [](void*, const char*, int32_t) -> int32_t { return MZ_OK; },
+        [](void* s) -> int32_t { return mz_stream_is_open(get(s)); },
+        [](void* s, void* buf, int32_t size) -> int32_t { return mz_stream_read(get(s), buf, size); },
+        write,
+        [](void* s) -> int64_t { return mz_stream_tell(get(s)); },
+        [](void* s, int64_t offset, int32_t origin) -> int32_t { return mz_stream_seek(get(s), offset, origin); },
+        [](void*) -> int32_t { return MZ_OK; },
+        [](void* s) -> int32_t { return mz_stream_error(get(s)); },
+        nullptr,
+        nullptr,
+        [](void* s, int32_t prop, int64_t* value) -> int32_t { return mz_stream_get_prop_int64(get(s), prop, value); },
+        [](void* s, int32_t prop, int64_t value) -> int32_t { return mz_stream_set_prop_int64(get(s), prop, value); },
+    };
+    stream.vtbl = &vtbl;
+    stream.base = nullptr;
+}
+
+int32_t ZipMemoryWriter::write(void* ptr, const void* buf, int32_t size) {
+    ZipMemoryWriter* self = static_cast<ZipMemoryWriter*>(ptr);
+    int64 end = mz_stream_tell(self->memory) + size;
+    if (self->needed || end > self->zip->getLimits().max_memory_size) {
+        self->needed = std::max(self->needed, end);
+        return MZ_WRITE_ERROR;
+    }
+    return mz_stream_write(self->memory, buf, size);
+}
+
+int64 ZipMemoryWriter::getSize() const {
+    int32_t size = 0;
+    if (memory) {
+        mz_stream_mem_get_buffer_length(memory, &size);
+    }
+    return size;
+}
+
+bool QoreZipFile::raiseMemory(ExceptionSink* xsink) const {
+    if (!memory_writer.needed) {
+        return false;
+    }
+    ZipCounter counter(getLimits(), 0, "writing a ZIP archive in memory");
+    if (!counter.addMemory(memory_writer.needed, nullptr, xsink)) {
+        xsink->raiseException("ZIP-ERROR", "the archive is not complete: it needed more memory than the "
+            "limits allowed");
+    }
+    return true;
+}
+
+int QoreZipFile::checkMemory(size_t size, ExceptionSink* xsink) {
+    QoreAutoRWReadLocker lock(rwlock);
+    if (!in_memory) {
+        return 0;
+    }
+    ZipCounter counter(getLimits(), 0, "writing a ZIP archive in memory");
+    return counter.addMemory(memory_writer.getSize(), nullptr, xsink) || counter.addMemory(size, nullptr, xsink)
+        ? -1 : 0;
+}
+
 // Constructor for new in-memory archive
 QoreZipFile::QoreZipFile(const ZipLimitValues& limits, ExceptionSink* xsink)
     : mode(ZIP_MODE_WRITE), reader(nullptr), writer(nullptr), mem_stream(nullptr),
@@ -190,7 +249,9 @@ QoreZipFile::QoreZipFile(const ZipLimitValues& limits, ExceptionSink* xsink)
         return;
     }
 
-    err = mz_zip_writer_open(writer, mem_stream, 0);
+    memory_writer.zip = this;
+    memory_writer.memory = mem_stream;
+    err = mz_zip_writer_open(writer, &memory_writer, 0);
     if (err != MZ_OK) {
         mz_zip_writer_delete(&writer);
         writer = nullptr;
@@ -421,7 +482,8 @@ void QoreZipFile::close(ExceptionSink* xsink) {
     source_data = nullptr;
     closed = true;
 
-    if (err != MZ_OK) {
+    // an archive in memory is dropped here, so it does not have to be complete
+    if (err != MZ_OK && !memory_writer.needed) {
         xsink->raiseException("ZIP-ERROR", "failed to write the end of the archive: error %d", err);
     }
 }
@@ -443,16 +505,24 @@ BinaryNode* QoreZipFile::toData(ExceptionSink* xsink) {
         return nullptr;
     }
 
+    // before the end of the archive is written: the archive stays as it is, and can be returned with a higher limit
+    ZipCounter counter(getLimits(), 0, "returning ZIP archive data");
+    if (counter.addMemory(memory_writer.getSize(), nullptr, xsink)) {
+        return nullptr;
+    }
+
     if (writer) {
         // Close the writer first to finalize the archive
         int32_t err = zip_close_writer(writer);
-        if (err != MZ_OK) {
+        if (err != MZ_OK || memory_writer.needed) {
             // the archive is not complete, so nothing can be returned later either
             mz_stream_close(mem_stream);
             mz_stream_mem_delete(&mem_stream);
             mem_stream = nullptr;
             closed = true;
-            xsink->raiseException("ZIP-ERROR", "failed to write the end of the archive: error %d", err);
+            if (!raiseMemory(xsink)) {
+                xsink->raiseException("ZIP-ERROR", "failed to write the end of the archive: error %d", err);
+            }
             return nullptr;
         }
     }
@@ -465,11 +535,6 @@ BinaryNode* QoreZipFile::toData(ExceptionSink* xsink) {
 
     if (!buf || buf_size <= 0) {
         xsink->raiseException("ZIP-ERROR", "failed to get archive data");
-        return nullptr;
-    }
-
-    ZipCounter counter(getLimits(), 0, "returning ZIP archive data");
-    if (counter.addMemory(buf_size, nullptr, xsink)) {
         return nullptr;
     }
 
@@ -534,6 +599,9 @@ bool QoreZipFile::checkOpenUnlocked(ExceptionSink* xsink, bool forWrite) {
         return false;
     }
 
+    if (forWrite && raiseMemory(xsink)) {
+        return false;
+    }
     return true;
 }
 
@@ -1245,7 +1313,7 @@ void QoreZipFile::addUnlocked(const char* name, const BinaryNode* data, const Qo
     mz_zip_writer_set_compress_level(writer, compression_level);
 
     int32_t err = zip_write_data(writer, data, &file_info);
-    if (err != MZ_OK) {
+    if (err != MZ_OK && !raiseMemory(xsink)) {
         xsink->raiseException("ZIP-ERROR", "failed to add entry '%s': error %d", name, err);
     }
 }
@@ -1303,7 +1371,7 @@ void QoreZipFile::addFile(const char* name, const char* filepath, const QoreHash
 
     // Use add_file instead of add_path
     int32_t err = mz_zip_writer_add_file(writer, filepath, name);
-    if (err != MZ_OK) {
+    if (err != MZ_OK && !raiseMemory(xsink)) {
         xsink->raiseException("ZIP-ERROR", "failed to add file '%s' as '%s': error %d", filepath, name, err);
     }
 }
@@ -1333,12 +1401,14 @@ void QoreZipFile::addDirectory(const char* name, ExceptionSink* xsink) {
     // Use entry API for directories
     int32_t err = mz_zip_writer_entry_open(writer, &file_info);
     if (err != MZ_OK) {
-        xsink->raiseException("ZIP-ERROR", "failed to add directory '%s': error %d", name, err);
+        if (!raiseMemory(xsink)) {
+            xsink->raiseException("ZIP-ERROR", "failed to add directory '%s': error %d", name, err);
+        }
         return;
     }
 
     err = mz_zip_writer_entry_close(writer);
-    if (err != MZ_OK) {
+    if (err != MZ_OK && !raiseMemory(xsink)) {
         xsink->raiseException("ZIP-ERROR", "failed to close directory entry '%s': error %d", name, err);
     }
 }
@@ -1615,7 +1685,8 @@ int QoreZipFile::planEntries(ZipExtractPlan& plan, const std::unordered_set<std:
         item.name = std::move(name);
         item.out_path = zip_join(plan.dest, resolved);
         if (item.out_path.size() >= PATH_MAX) {
-            xsink->raiseException("ZIP-ERROR", "failed to extract an entry: its path is too long: it has " QLLD " bytes, "
+            xsink->raiseException("ZIP-ERROR", "failed to extract an entry: its path is too long: it has " QLLD
+                " bytes, "
                 "and the system allows less than %d", (int64)item.out_path.size(), PATH_MAX);
             return -1;
         }
@@ -2360,17 +2431,21 @@ void QoreZipFile::addSymlink(const char* name, const char* target, ExceptionSink
 
     int32_t err = mz_zip_writer_entry_open(writer, &file_info);
     if (err != MZ_OK) {
-        xsink->raiseException("ZIP-ERROR", "failed to add symlink entry '%s': error %d", name, err);
+        if (!raiseMemory(xsink)) {
+            xsink->raiseException("ZIP-ERROR", "failed to add symlink entry '%s': error %d", name, err);
+        }
         return;
     }
 
     // Write the symlink target as the entry's data content
     err = mz_zip_writer_entry_write(writer, target, strlen(target));
-    if (err < 0) {
+    int32_t close_err = mz_zip_writer_entry_close(writer);
+    if (err >= 0) {
+        err = close_err;
+    }
+    if (err < 0 && !raiseMemory(xsink)) {
         xsink->raiseException("ZIP-ERROR", "failed to write symlink target for '%s': error %d", name, err);
     }
-
-    mz_zip_writer_entry_close(writer);
 }
 
 QoreListNode* QoreZipFile::verify(const QoreHashNode* opts, ExceptionSink* xsink) {
@@ -2756,8 +2831,10 @@ void QoreZipFile::addPath(const char* path, const char* root_path, const QoreHas
             return;
         }
         if (err != MZ_OK) {
-            xsink->raiseException("ZIP-ERROR", "failed to add path '%s': cannot add '%s': error %d", path,
-                file.c_str(), err);
+            if (!raiseMemory(xsink)) {
+                xsink->raiseException("ZIP-ERROR", "failed to add path '%s': cannot add '%s': error %d", path,
+                    file.c_str(), err);
+            }
             return;
         }
     }
@@ -2997,6 +3074,10 @@ QoreHashNode* QoreZipFile::replaceEntries(const char* archive_path, const QoreHa
                 mz_zip_writer_set_compress_method(dst_writer, file_info->compression_method);
                 applyEncryption(dst_writer, password, encryption_method, &new_info);
 
+                // several entries can have the name
+                if (counter.addBytes(rep_data->size(), entry_name.c_str(), xsink)) {
+                    break;
+                }
                 int32_t add_err = zip_write_data(dst_writer, rep_data, &new_info);
                 if (add_err != MZ_OK) {
                     xsink->raiseException("ZIP-ERROR", "failed to write replacement for '%s': error %d",

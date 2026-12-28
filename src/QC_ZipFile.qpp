@@ -472,8 +472,8 @@ nothing ZipFile::close() {
     @throw ZIP-ERROR error getting archive data, or archive not in memory mode
     @throw ZIP-ERROR a stream of the archive is not finished, or a callback of an extraction runs; the archive stays open
         in this case
-    @throw ZIP-LIMIT-ERROR the data is larger than \c max_memory_size (see @ref ziplimits); it can be read after the
-    limit was raised
+    @throw ZIP-LIMIT-ERROR the data is larger than \c max_memory_size (see @ref ziplimits). If what was added is larger,
+        it can be read after the limit was raised; if only the end of the archive does not fit, the archive is closed
 */
 binary ZipFile::toData() {
     return zf->toData(xsink);

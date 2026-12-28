@@ -73,11 +73,13 @@ class SharedReaderThreadsTest inherits QUnit::Test {
                 check("a", content("a"), zip.readText("a"));
                 check("count", 3, zip.count());
                 check("entries", ("a", "b", "c"), (map $1.name, zip.entries()));
+                check("readAll", {"b": binary(content("b")), "c": binary(content("c"))}, zip.readAll(("b", "c")));
             }
         }, sub () {
             for (int i = 0; i < Rounds; ++i) {
                 check("b", content("b"), zip.readText("b"));
                 check("info", "c", zip.getEntry("c").name);
+                check("readAll", {"a": binary(content("a"))}, zip.readAll("a"));
                 check("verify", (True, True, True), (map $1.valid, zip.verify()));
                 zip.setPassword("password " + i);
                 zip.extractEntry("c", tmp.path + "/c");

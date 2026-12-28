@@ -124,6 +124,31 @@ private:
     bool ended = false;
 };
 
+class QoreZipFile;
+
+//! The stream of minizip that the writer of an archive in memory writes to; it writes no more than the limits allow
+struct ZipMemoryWriter {
+    //! minizip gets the object as a pointer to this member, so it is the first one
+    mz_stream stream;
+    const QoreZipFile* zip = nullptr;
+    //! the stream with the data
+    void* memory = nullptr;
+    //! the size that the archive would have if it is more than the limit; nothing is written after that
+    int64 needed = 0;
+
+    DLLLOCAL ZipMemoryWriter();
+
+    //! Returns the size of the archive
+    DLLLOCAL int64 getSize() const;
+
+private:
+    DLLLOCAL static void* get(void* ptr) {
+        return static_cast<ZipMemoryWriter*>(ptr)->memory;
+    }
+
+    DLLLOCAL static int32_t write(void* ptr, const void* buf, int32_t size);
+};
+
 //! QoreZipFile - private data class for ZipFile Qore class
 /** This class is thread-safe: all public methods acquire the lock. Every method that moves the reader or reads from it
     takes the write lock, as there is one reader with one position, and calls takeReader() before; so do the streams for
@@ -168,6 +193,13 @@ public:
 
     //! Check if there are active streams
     DLLLOCAL bool hasActiveStreams() const { return active_streams > 0; }
+
+    //! Checks if an archive in memory can have more data; an archive in a file always can
+    /** @param size the size of the data
+
+        @return 0 for OK, -1 for an exception
+    */
+    DLLLOCAL int checkMemory(size_t size, ExceptionSink* xsink);
 
     //! Returns the limits for each call
     DLLLOCAL ZipLimitValues getLimits() const {
@@ -308,12 +340,16 @@ public:
     DLLLOCAL QoreObject* openOutputStream(const char* name, const QoreHashNode* opts, ExceptionSink* xsink);
 
 private:
+    //! Raises an exception if an archive in memory has reached its limit; returns false if not
+    DLLLOCAL bool raiseMemory(ExceptionSink* xsink) const;
+
     mutable QoreRWLock rwlock;          //!< Read-write lock for thread safety
     std::string filepath;
     ZipMode mode;
     void* reader;                        //!< mz_zip_reader handle
     void* writer;                        //!< mz_zip_writer handle
     void* mem_stream;                    //!< memory stream for in-memory archives
+    ZipMemoryWriter memory_writer;       //!< what the writer of an in-memory archive writes to
     std::string password;
     std::string archive_comment;         //!< Archive comment storage for minizip writer lifetime
     bool in_memory;

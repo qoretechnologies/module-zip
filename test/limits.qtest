@@ -72,6 +72,10 @@ public class ZipLimitsTest inherits QUnit::Test {
         addTestCase("a compressed directory", \directoryTest());
         addTestCase("all entries at once", \readAllTest());
         addTestCase("streams", \streamTest());
+        addTestCase("new archives in memory", \newArchiveTest());
+        addTestCase("links and lower limits in new archives", \linkMemoryTest());
+        addTestCase("entries of the same name", \sameNameTest());
+        addTestCase("the read position after a limit", \readPositionTest());
         addTestCase("cancelled calls", \cancelTest());
         addTestCase("data providers", \providerTest());
         addTestCase("qzip", \qzipTest());
@@ -427,10 +431,17 @@ public class ZipLimitsTest inherits QUnit::Test {
 
         # a new archive in memory
         zip = new ZipFile(limits("max_memory_size", 1000));
-        zip.add("a", binary(strmul("a", 2000)), <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        reached("max_memory_size", 1000, NOTHING, "add", sub () {
+            zip.add("a", binary(strmul("a", 2000)), <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        });
         reached("max_memory_size", 1000, NOTHING, "toData", sub () { zip.toData(); });
         zip.setLimits(new ZipLimits());
-        assertEq(2000, (new ZipFile(zip.toData())).read("a").size(), "after the limit was raised");
+        assertThrows("ZIP-ERROR", "closed", sub () { zip.toData(); });
+        # a limit that is raised in time counts
+        zip = new ZipFile(limits("max_memory_size", 1000));
+        zip.setLimits(new ZipLimits());
+        zip.add("a", binary(strmul("a", 2000)), <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        assertEq(2000, (new ZipFile(zip.toData())).read("a").size());
     }
 
     totalTest() {
@@ -472,7 +483,9 @@ public class ZipLimitsTest inherits QUnit::Test {
         };
         reached("max_total_size", 999, "a", "replaceEntries", sub () { replace(999); });
         assertEq(data, File::readBinaryFile(path));
-        replace(1000);
+        # the new content is counted, too
+        reached("max_total_size", 1002, "a", "replaceEntries", sub () { replace(1002); });
+        replace(1003);
         ZipFile zip(path);
         zip.setPassword("secret");
         assertEq(binary("new"), zip.read("a"));
@@ -892,6 +905,226 @@ public class ZipLimitsTest inherits QUnit::Test {
         assertEq(-1, zip.openRead("a").peek());
     }
 
+    newArchiveTest() {
+        int mib = 1024 * 1024;
+        binary part = get_random_bytes(mib);
+        string dir = newDir();
+        writeData(dir + "/part", part);
+        hash<ZipAddOptions> store = <ZipAddOptions>{"compression_method": ZIP_CM_STORE};
+        # what goes into an archive in memory is counted before it is there
+        hash<string, code> calls = {
+            "add": sub (ZipFile zip, string name) { zip.add(name, part, store); },
+            "add, compressed": sub (ZipFile zip, string name) { zip.add(name, part); },
+            "add, encrypted": sub (ZipFile zip, string name) {
+                zip.add(name, part, store + <ZipAddOptions>{"password": "secret"});
+            },
+            "addText": sub (ZipFile zip, string name) { zip.addText(name, strmul("t", mib), NOTHING, store); },
+            "addFile": sub (ZipFile zip, string name) { zip.addFile(name, dir + "/part", store); },
+            "addPath": sub (ZipFile zip, string name) { zip.addPath(dir + "/part", dir, store); },
+            "addDirectory": sub (ZipFile zip, string name) { zip.addDirectory(name); },
+            "addSymlink": sub (ZipFile zip, string name) { zip.addSymlink(name, "a"); },
+            "stream": sub (ZipFile zip, string name) {
+                ZipOutputStream os = zip.openWrite(name, store);
+                os.write(part);
+                os.close();
+            },
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            code call = i.value;
+            int size = i.key =~ /link|Directory/ ? 30000 : 3 * mib;
+            ZipFile zip(limits("max_memory_size", size));
+            int done;
+            reached("max_memory_size", size, NOTHING, i.key, sub () {
+                for (int n = 0; n < 1000; ++n) {
+                    call(zip, "e" + n);
+                    ++done;
+                }
+            });
+            if (size > mib) {
+                assertEq(2, done, i.key);
+            }
+            zip.setLimits(new ZipLimits());
+            if (i.key == "stream") {
+                # nothing of the entry was written, so the archive can still be used
+                assertEq(2, (new ZipFile(zip.toData())).count());
+                continue;
+            }
+            assertThrows("ZIP-ERROR", "not complete", sub () { zip.addDirectory("d"); });
+            assertThrows("ZIP-ERROR", "not complete", sub () { zip.toData(); });
+            zip.close();
+        }
+        # so does what is there already
+        ZipFile two(limits("max_memory_size", 1000));
+        two.add("a", binary(strmul("a", 700)), store);
+        ZipOutputStream second = two.openWrite("b");
+        reached("max_memory_size", 1000, NOTHING, "second", sub () { second.write(binary(strmul("b", 300))); });
+        # an entry that is still written counts, too
+        ZipFile zip(limits("max_memory_size", 1000));
+        ZipOutputStream os = zip.openWrite("a");
+        os.write(binary(strmul("a", 600)));
+        reached("max_memory_size", 1000, NOTHING, "stream", sub () { os.write(binary(strmul("a", 600))); });
+        assertThrows("OUTPUT-STREAM-CLOSED-ERROR", sub () { os.write(binary("a")); });
+        zip.add("a", binary(strmul("a", 600)));
+        assertEq(600, (new ZipFile(zip.toData())).read("a").size());
+        # what is dropped needs no exception
+        zip = new ZipFile(limits("max_memory_size", 1000));
+        zip.add("a", binary(strmul("a", 850)), store);
+        zip.close();
+
+        # a file has no such limit
+        zip = new ZipFile(dir + "/a.zip", "w", False, limits("max_memory_size", 1000));
+        zip.add("a", part, store);
+        os = zip.openWrite("b");
+        os.write(part);
+        os.close();
+        zip.close();
+        assertEq(part, (new ZipFile(dir + "/a.zip", "r")).read("a"));
+    }
+
+    linkMemoryTest() {
+        # wherever the limit is reached, the call for the link says so, and not the one after it
+        int added = 0;
+        int refused = 0;
+        foreach int size in (xrange(1, 200)) {
+            ZipFile zip(limits("max_memory_size", size));
+            try {
+                zip.addSymlink("link", "target");
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq("ZIP-LIMIT-ERROR", ex.err, sprintf("%d: %s", size, ex.desc));
+                ++refused;
+                continue;
+            }
+            ++added;
+            zip.setLimits(limits("max_memory_size", 10000));
+            zip.add("a", binary("a"));
+            assertEq(2, (new ZipFile(zip.toData())).count(), size.toString());
+        }
+        assertGt(0, added);
+        assertGt(0, refused);
+
+        # a limit that is lower than what was written before
+        ZipFile zip();
+        zip.add("a", binary(strmul("a", 1000)), <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        zip.setLimits(limits("max_memory_size", 500));
+        reached("max_memory_size", 500, NOTHING, "lower limit", sub () { zip.toData(); });
+        zip.setLimits(limits("max_memory_size", 2000));
+        assertEq(1000, (new ZipFile(zip.toData())).read("a").size());
+
+        # the entry fits, but not the end of the archive
+        zip = new ZipFile();
+        zip.add("a", binary(strmul("a", 1000)), <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        zip.setLimits(limits("max_memory_size", 1060));
+        reached("max_memory_size", 1060, NOTHING, "end of the archive", sub () { zip.toData(); });
+        assertThrows("ZIP-ERROR", "already closed", sub () { zip.toData(); });
+    }
+
+    sameNameTest() {
+        ZipFile zip();
+        zip.add("a", binary("1"));
+        zip.add("b", binary("b"));
+        zip.add("a", binary("22"));
+        zip.add("a", binary());
+        zip.add("b", binary("bb"));
+        binary data = zip.toData();
+        string dir = newDir();
+        string path = dir + "/a.zip";
+        code sizes = list<string> sub () {
+            ZipFile z(path, "r");
+            # all entries can be read
+            assertEq(True, (foldl $1 && $2, (map $1.valid, z.verify())));
+            return map $1.name + $1.size, z.entries();
+        };
+        writeData(path, data);
+        assertEq(("a1", "b1", "a2", "a0", "b2"), sizes());
+        assertEq((2, 3), ZipFile::replaceEntries(path, NOTHING, ("b",)).("deleted_count", "copied_count").values());
+        assertEq(("a1", "a2", "a0"), sizes());
+        writeData(path, data);
+        assertEq((3, 2), ZipFile::replaceEntries(path, {"a": binary("new")}).("replaced_count", "copied_count")
+            .values());
+        assertEq(("a3", "b1", "a3", "a3", "b2"), sizes());
+        # new content counts for each entry that gets it
+        writeData(path, data);
+        reached("max_total_size", 250, "a", "replaceEntries", sub () {
+            ZipFile::replaceEntries(path, {"a": binary(strmul("n", 100))}, NOTHING, NOTHING,
+                limits("max_total_size", 250));
+        });
+        assertEq(data, File::readBinaryFile(path));
+        ZipFile::replaceEntries(path, {"a": binary(strmul("n", 100))}, NOTHING, NOTHING, limits("max_total_size", 310));
+        assertEq(("a100", "b1", "a100", "a100", "b2"), sizes());
+    }
+
+    readPositionTest() {
+        string dir = newDir();
+        int n = 0;
+        hash<string, code> calls = {
+            "read": sub (ZipFile zip) { zip.read("c"); },
+            "readText": sub (ZipFile zip) { zip.readText("c"); },
+            "readAll": sub (ZipFile zip) { zip.readAll(); },
+            "verify": sub (ZipFile zip) { zip.verify(); },
+            "extractAll": sub (ZipFile zip) { zip.extractAll(dir + "/" + ++n); },
+            "extractEntries": sub (ZipFile zip) { zip.extractEntries(dir + "/" + ++n, ("c",)); },
+            "extractEntry": sub (ZipFile zip) { zip.extractEntry("c", dir + "/c"); },
+            "stream": sub (ZipFile zip) { zip.openRead("c").read(300); },
+            "entries": sub (ZipFile zip) { zip.entries(); },
+            "count": sub (ZipFile zip) { zip.count(); },
+            "hasEntry": sub (ZipFile zip) { zip.hasEntry("c"); },
+            "getEntry": sub (ZipFile zip) { zip.getEntry("c"); },
+            "openRead": sub (ZipFile zip) { zip.openRead("c"); },
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            bool search = i.key =~ /^(entries|count|hasEntry|getEntry|openRead)$/;
+            (string limit, int allowed) = search ? ("max_entries", 2) : ("max_total_size", 250);
+            ZipFile zip(archive(), False, limits(limit, allowed));
+            ZipInputStream before = zip.openRead("a");
+            assertEq(10, before.read(10).size(), i.key);
+            try {
+                i.value(zip);
+                fail(i.key);
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq("ZIP-LIMIT-ERROR", ex.err, i.key + ": " + ex.desc);
+            }
+            # the call has used the archive, so the stream has lost its place, and says so
+            assertThrows("ZIP-STREAM-ERROR", "another call has used the archive", \before.read(), 10, i.key);
+            # the position is free for the next call and for a new stream
+            assertEq(strmul("b", 200), zip.readText("b"), i.key);
+            ZipInputStream after = zip.openRead("b");
+            assertEq(200, after.read(200).size(), i.key);
+            assertEq(NOTHING, after.read(1), i.key);
+            zip.close();
+        }
+
+        # the same for a call that reads no entry
+        {
+            ZipFile zip(archive());
+            ZipInputStream before = zip.openRead("a");
+            assertEq(10, before.read(10).size());
+            assertEq({}, zip.readAll(("none",)));
+            assertThrows("ZIP-STREAM-ERROR", "another call has used the archive", \before.read(), 10);
+            assertEq(strmul("b", 200), zip.readText("b"));
+            zip.close();
+        }
+
+        # a call in the callback of an extraction reaches a limit of its own; the extraction goes on
+        ZipFile zip(archive());
+        list<string> errors();
+        hash<ZipExtractResult> result = zip.extractAll(dir + "/callback", <ZipExtractOptions>{
+            "entry_callback": sub (string name) {
+                zip.setLimits(limits("max_total_size", 250));
+                try {
+                    zip.readAll();
+                } catch (hash<ExceptionInfo> ex) {
+                    push errors, ex.err;
+                }
+            },
+        });
+        assertEq(("ZIP-LIMIT-ERROR", "ZIP-LIMIT-ERROR", "ZIP-LIMIT-ERROR"), errors);
+        assertEq(3, result.extracted_count);
+        foreach hash<auto> i in (Sizes.pairIterator()) {
+            assertEq(strmul(i.key, i.value), File::readTextFile(dir + "/callback/" + i.key), i.key);
+        }
+        zip.close();
+    }
+
     cancelTest() {
         string dir = newDir();
         string path = dir + "/a.zip";
@@ -947,10 +1180,19 @@ public class ZipLimitsTest inherits QUnit::Test {
             cancel_thread(tid);
             done.waitForZero();
             assertEq("THREAD-CANCELLED", result, i.key);
+            # the next call gets the read position
+            assertEq("x", (i.key == "stream" ? streamed : zip).readText("small"), i.key);
             assertEq(data, File::readBinaryFile(path), i.key);
             assertEq((), (select names(dir), $1 != "a.zip" && $1 != "x"), i.key);
         }
         assertEq(2, zip.count(), "the object can still be used");
+        # no call has kept the read position or is counted as a stream
+        foreach ZipFile archive in ((zip, streamed)) {
+            ZipInputStream is = archive.openRead("small");
+            assertEq(binary("x"), is.read(10));
+            assertEq(NOTHING, is.read(10));
+            archive.close();
+        }
     }
 
     providerTest() {

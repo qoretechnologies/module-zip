@@ -61,6 +61,12 @@ void ZipOutputStream::write(const void* ptr, int64 count, ExceptionSink* xsink) 
         xsink->raiseException("ZIP-STREAM-ERROR", "stream is closed");
         return;
     }
+    if (count > 0 && static_cast<uint64_t>(count) <= SIZE_MAX - buffer->size()
+            && parent->checkMemory(buffer->size() + count, xsink)) {
+        closed = true;
+        parent->derefStream();
+        return;
+    }
     if (count > 0 && (static_cast<uint64_t>(count) > SIZE_MAX - buffer->size()
             || buffer->writeTo(buffer->size(), ptr, count))) {
         closed = true;

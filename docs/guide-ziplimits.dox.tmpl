@@ -10,7 +10,7 @@
     |!Option|!Default|!What is counted
     |\c max_entries|250000|the entries of an archive, and the directories that are made for their paths
     |\c max_entry_size|1 GiB|the content of one entry that is returned in memory
-    |\c max_memory_size|1 GiB|the content that a call returns in memory, and the names and other information of all entries that it returns or needs
+    |\c max_memory_size|1 GiB|the content that a call returns in memory, and the names and other information of all entries that it returns or needs; also the size of a new archive in memory
     |\c max_total_size|64 GiB|all data that a call unpacks or copies
     |\c max_ratio|200|how many times larger than the whole archive the unpacked data can be; compared only when a call has unpacked more than 8 GiB, so it ends nothing below that
 
@@ -49,6 +49,8 @@ zip.extractAll("/dest");
       had when it was opened.
     - @ref Qore::Zip::ZipFile::diff() "ZipFile::diff()" counts the entries of each archive for itself, and all else
       for both together.
+    - A new archive in memory is counted while entries are added to it. When it reaches \c max_memory_size, it is not
+      complete and cannot be used.
     - @ref Qore::Zip::ZipFile::replaceEntries() "ZipFile::replaceEntries()" copies unchanged entries as they are, so
       what counts is their size in the archive.
     - @ref Qore::Zip::ZipFile::addPath() "ZipFile::addPath()" counts what it finds for \c max_entries, also links that
