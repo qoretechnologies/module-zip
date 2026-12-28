@@ -447,9 +447,9 @@ ZipFile::destructor() {
 }
 
 //! Closes the archive
-/** The end of a new archive is written here, with the list of its entries. Only when this method has returned is it
-    certain that what was added is in the archive: if the disk has no room for the end, an exception is raised, and the
-    file cannot be read as an archive. The archive is closed also if this fails, but not if one of its streams is not
+/** The end of a new archive is written here, with the list of its entries. Only when this method has returned is the
+    archive completely written to the file: if the disk has no room for the end, an exception is raised, and the file
+    cannot be read as an archive. The archive is closed also if this fails, but not if one of its streams is not
     finished or an extraction is running.
 
     @throw ZIP-ERROR error closing the archive, for example if its end cannot be written; the archive is not complete

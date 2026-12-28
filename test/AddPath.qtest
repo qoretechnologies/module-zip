@@ -408,15 +408,16 @@ public class ZipAddPathTest inherits QUnit::Test {
     }
 
     longSetTest() {
-        # looking for a character in a set is quick, however long the set is
+        # looking for a character in a set is quick, however long the set is; the limit is for a comparison that goes
+        # through the set for each character, which takes much longer
         string dir = newDir();
-        map writeData(dir + "/" + strmul("a", 240) + $1, "x"), xrange(10, 60);
+        map writeData(dir + "/" + strmul("a", 240) + $1, "x"), xrange(10, 1010);
         string set = strmul("bd", 1500000);
         ZipFile zip();
         date start = now_us();
         zip.addPath(dir + "/*[" + set + "]c");
         zip.addPath(dir + "/*[" + set + "a]1?");
-        assertLt(20s, now_us() - start);
+        assertLt(5m, now_us() - start);
         assertEq(10, (new ZipFile(zip.toData())).count());
     }
 
