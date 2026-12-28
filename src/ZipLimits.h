@@ -88,8 +88,8 @@ public:
     //! Counts an entry of the current pass
     DLLLOCAL int addEntry(ExceptionSink* xsink);
 
-    //! Counts a directory that will be made, and its path, which is kept until the end of the call
-    DLLLOCAL int addDirectory(const std::string& path, const char* entry, ExceptionSink* xsink);
+    //! Counts a directory that will be made, or what is found below a path to add, and its path, which is kept
+    DLLLOCAL int addPath(const std::string& path, const char* entry, ExceptionSink* xsink);
 
     //! Counts memory that is kept until the end of the call
     DLLLOCAL int addMemory(int64 size, const char* entry, ExceptionSink* xsink);

@@ -15,6 +15,9 @@
     - an extracted file gets its name when it is complete: if an entry cannot be read, an old file of this name stays,
       and there is no incomplete file. The new file has another name in the same directory until then, which starts
       with <tt>.qore-zip-</tt>, and it stays there if the process is killed
+    - @ref Qore::Zip::ZipFile::addPath() asks the policy of a sandboxed program for each file and directory below the
+      path, and adds nothing if one is denied. It has the same limits as the calls that read archives, ends when its
+      thread is cancelled, and refuses pipes and devices; the paths can be as long as the system allows
     - all calls that read archives end when their thread is cancelled, also while they skip or copy entries
     - \c qzip has the option <tt>--limit</tt>
 

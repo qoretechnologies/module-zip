@@ -721,7 +721,18 @@ nothing ZipFile::extractEntry(string name, string destPath) [dom=FILESYSTEM] {
 }
 
 //! Recursively adds a file or directory to the archive
-/** @param path the filesystem path to add (file or directory)
+/** The names of the entries are the paths, without a slash at the start. A \c "*" in the last name of a path that does
+    not exist matches the names in its directory.
+
+    Symbolic links are left out and never followed, also if \a path itself is one. All files and directories are found
+    and checked before the first one is added: if the policy of a sandboxed program denies one of them, or if there is
+    something else, such as a pipe or a device, an exception is raised and nothing is added. The policy is asked again
+    when each of them is opened.
+
+    What is found counts for \c max_entries, the paths for \c max_memory_size, and the content for \c max_total_size;
+    see @ref ziplimits.
+
+    @param path the filesystem path to add (file or directory)
     @param root_path the base path for computing relative entry names; if not provided, the parent
         directory of \a path is used
     @param opts optional @ref Qore::Zip::ZipAddOptions for compression and encryption settings

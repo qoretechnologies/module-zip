@@ -129,13 +129,16 @@ int ZipCounter::addEntry(ExceptionSink* xsink) {
     return entries % 100 == 1 && qore_check_cancel(xsink, action) ? -1 : 0;
 }
 
-int ZipCounter::addDirectory(const std::string& path, const char* entry, ExceptionSink* xsink) {
+int ZipCounter::addPath(const std::string& path, const char* entry, ExceptionSink* xsink) {
     if (++entries > limits.max_entries) {
-        return raise("max_entries", limits.max_entries, entry, "the call makes too many entries and directories",
+        return raise("max_entries", limits.max_entries, entry, "the call has too many entries and directories",
             xsink);
     }
     // the path is noted, and is in the exception if there is one
-    return addMemory(PathSize + 2 * (int64)path.size(), entry, xsink);
+    if (addMemory(PathSize + 2 * (int64)path.size(), entry, xsink)) {
+        return -1;
+    }
+    return entries % 100 == 1 && qore_check_cancel(xsink, action) ? -1 : 0;
 }
 
 int ZipCounter::addMemory(int64 size, const char* entry, ExceptionSink* xsink) {
@@ -157,7 +160,7 @@ int ZipCounter::addContent(int64 size, const char* entry, ExceptionSink* xsink) 
 
 int ZipCounter::addBytes(int64 size, const char* entry, ExceptionSink* xsink) {
     if (size > limits.max_total_size - bytes) {
-        return raise("max_total_size", limits.max_total_size, entry, "the call unpacks too much data", xsink);
+        return raise("max_total_size", limits.max_total_size, entry, "the call reads too much data", xsink);
     }
     bytes += size;
     if (bytes > RatioFrom && (bytes - 1) / limits.max_ratio >= archive_size) {

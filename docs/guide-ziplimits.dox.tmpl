@@ -51,6 +51,8 @@ zip.extractAll("/dest");
       for both together.
     - @ref Qore::Zip::ZipFile::replaceEntries() "ZipFile::replaceEntries()" copies unchanged entries as they are, so
       what counts is their size in the archive.
+    - @ref Qore::Zip::ZipFile::addPath() "ZipFile::addPath()" counts what it finds for \c max_entries, also links that
+      it leaves out, the paths for \c max_memory_size, and the content of the files for \c max_total_size.
     - The size of an archive in several parts is that of all parts.
     - A directory that an extraction makes counts for \c max_entries, also if it is an entry itself, and its path for
       \c max_memory_size. A path that is longer than the system allows is refused with \c ZIP-ERROR before anything is
