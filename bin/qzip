@@ -57,6 +57,15 @@ class QZip {
             "help": "h,help",
             "no-color": "C,no-color",
             "password": "p,password=s",
+            "limit": "limit=s@",
+        };
+
+        #! The units for sizes in limits
+        const LimitUnits = {
+            "K": 1024,
+            "M": 1024 * 1024,
+            "G": 1024 * 1024 * 1024,
+            "T": 1024 * 1024 * 1024 * 1024,
         };
 
         #! Valid encryption method names (in order of help-text listing).
@@ -113,6 +122,7 @@ class QZip {
         const DiffOpts = {
             "help": "h,help",
             "no-color": "C,no-color",
+            "limit": "limit=s@",
             "all": "a,all",
         };
 
@@ -157,6 +167,9 @@ class QZip {
 
     private {
         TerminalColor c;
+
+        #! The limits for reading archives; set by parseOpts()
+        *ZipLimits limits;
     }
 
     constructor() {
@@ -225,6 +238,7 @@ class QZip {
         printf("  %-20s %s\n", tc.key("-h, --help"), "Show help");
         printf("  %-20s %s\n", tc.key("-C, --no-color"), "Disable color output");
         printf("  %-20s %s\n", tc.key("-p, --password"), "Archive password");
+        printf("  %-20s %s\n", tc.key("--limit"), "Limit for reading archives, as in max_total_size=100G");
         printf("  %-20s %s\n", tc.key("--version"), "Show version");
         printf("\nRun %s for command-specific help.\n", tc.cyan("qzip <command> --help"));
     }
@@ -246,7 +260,27 @@ class QZip {
         if (opts.help) {
             return opts;
         }
+        limits = getLimits(cast<*softlist<string>>(opts.limit));
         return opts;
+    }
+
+    # Returns the limits for reading archives from values such as "max_total_size=100G"
+    private *ZipLimits getLimits(*softlist<string> args) {
+        if (!args) {
+            return;
+        }
+        # the names of all limits
+        list<string> known = keys (new ZipLimits()).get();
+        hash<ZipLimitOptions> values();
+        foreach string arg in (args) {
+            *list<*string> parts = (arg =~ x/^([a-z_]+)=([0-9]+)([KMGT]?)$/);
+            if (!parts || !inlist(parts[0], known)) {
+                throw "QZIP-ERROR", sprintf("invalid limit '%s'; give a name and a number, as in max_total_size=100G; "
+                    "valid names: %s", arg, (foldl $1 + ", " + $2, known));
+            }
+            values{parts[0]} = parts[1].toInt() * (parts[2].val() ? LimitUnits{parts[2]} : 1);
+        }
+        return new ZipLimits(values);
     }
 
     # Resolve an encryption-method CLI name to a ZIP_EM_* constant. Returns NOTHING when \a name is
@@ -285,7 +319,7 @@ class QZip {
         }
 
         string archive_path = shift ARGV;
-        ZipFile zip(archive_path, "r");
+        ZipFile zip(archive_path, "r", False, limits);
         list<hash<ZipEntryInfo>> entries = zip.entries();
 
         entries = filterEntries(entries, opts);
@@ -396,7 +430,7 @@ class QZip {
             mkdir_ex(dest, 0755, True);
         }
 
-        ZipFile zip(archive_path, "r");
+        ZipFile zip(archive_path, "r", False, limits);
         list<hash<ZipEntryInfo>> all_entries = zip.entries();
 
         hash<ZipExtractOptions> extract_opts();
@@ -560,7 +594,7 @@ class QZip {
         }
 
         string archive_path = shift ARGV;
-        ZipFile zip(archive_path, "r");
+        ZipFile zip(archive_path, "r", False, limits);
         list<hash<ZipEntryInfo>> entries = zip.entries();
         *string comment = zip.comment();
         zip.close();
@@ -633,7 +667,7 @@ class QZip {
         }
 
         string archive_path = shift ARGV;
-        ZipFile zip(archive_path, "r");
+        ZipFile zip(archive_path, "r", False, limits);
 
         hash<ZipExtractOptions> verify_opts();
         if (opts.password) {
@@ -814,7 +848,7 @@ class QZip {
         string archive_path = shift ARGV;
         list<string> entries = cast<list<string>>(ARGV);
 
-        hash<auto> result = ZipFile::replaceEntries(archive_path, NOTHING, entries);
+        hash<auto> result = ZipFile::replaceEntries(archive_path, NOTHING, entries, NOTHING, limits);
 
         printf("%s deleted %s from %s (%s entries kept)\n",
             c.success("OK"),
@@ -859,7 +893,7 @@ class QZip {
             replacements{entry_name} = ReadOnlyFile::readBinaryFile(file_path);
         }
 
-        hash<auto> result = ZipFile::replaceEntries(archive_path, replacements, NOTHING, opts.password);
+        hash<auto> result = ZipFile::replaceEntries(archive_path, replacements, NOTHING, opts.password, limits);
 
         printf("%s replaced %s in %s (%s entries kept)\n",
             c.success("OK"),
@@ -899,7 +933,7 @@ class QZip {
         }
 
         *int em = resolveEncryption(opts.encryption);
-        hash<auto> result = ZipFile::recompress(archive_path, cm, opts.level, opts.password, em);
+        hash<auto> result = ZipFile::recompress(archive_path, cm, opts.level, opts.password, em, limits);
 
         printf("%s recompressed %s to %s (%s entries, %s -> %s)\n",
             c.success("OK"),
@@ -929,7 +963,7 @@ class QZip {
         string archive1 = shift ARGV;
         string archive2 = shift ARGV;
 
-        hash<ZipDiffResult> result = ZipFile::diff(archive1, archive2);
+        hash<ZipDiffResult> result = ZipFile::diff(archive1, archive2, limits);
 
         foreach hash<ZipEntryInfo> entry in (result.added) {
             printf("  %s %s %s\n", c.success("+"), c.green(entry.name),

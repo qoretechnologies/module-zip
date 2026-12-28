@@ -25,13 +25,14 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! Add path data provider
-public class ZipAddPathDataProvider inherits AbstractDataProvider {
+public class ZipAddPathDataProvider inherits ZipDataProviderBase {
     public {
         #! Provider info
         const ProviderInfo = <DataProviderInfo>{
             "name": "add-path",
             "desc": "Recursively add a file or directory to a ZIP archive",
             "type": "ZipAddPathDataProvider",
+            "constructor_options": ZipDataProviderBase::ConstructorOptions,
             "supports_request": True,
         };
 
@@ -42,12 +43,11 @@ public class ZipAddPathDataProvider inherits AbstractDataProvider {
         static ZipAddPathResponseDataType ResponseType();
     }
 
-    private {
-        *hash<auto> opts;
+    constructor(*hash<auto> opts) : ZipDataProviderBase(opts) {
     }
 
-    constructor(*hash<auto> opts) {
-        self.opts = opts;
+    #! Creates the object with the given limits
+    constructor(ZipLimits limits) : ZipDataProviderBase(limits) {
     }
 
     string getName() {

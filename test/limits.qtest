@@ -1,0 +1,1074 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*
+    Qore zip module: tests of the limits
+    Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%prepend-module-path "${SCRIPT_DIR}"
+
+%requires QUnit
+%requires Util
+%requires zip
+%requires DataProvider
+%requires ZipDataProvider
+%requires ZipLentUser
+
+%exec-class ZipLimitsTest
+
+public class ZipLimitsTest inherits QUnit::Test {
+    private {
+        string root;
+        int count = 0;
+
+        const Defaults = <ZipLimitOptions>{
+            "max_entries": 250000,
+            "max_entry_size": 1024 * 1024 * 1024,
+            "max_memory_size": 1024 * 1024 * 1024,
+            "max_total_size": 64 * 1024 * 1024 * 1024,
+            "max_ratio": 200,
+        };
+
+        #! three entries of 100, 200 and 300 bytes
+        const Sizes = {"a": 100, "b": 200, "c": 300};
+    }
+
+    constructor() : Test("zip limits", "1.0") {
+        root = normalize_dir(tmp_location()) + "/zip_limits_" + getpid();
+
+        addTestCase("the limits", \valuesTest());
+        addTestCase("who can raise them", \raiseTest());
+        addTestCase("number of entries", \entriesTest());
+        addTestCase("size of an entry in memory", \entrySizeTest());
+        addTestCase("memory of a call", \memoryTest());
+        addTestCase("size of all that is unpacked", \totalTest());
+        addTestCase("size of what is read for a change or comparison", \totalChangeTest());
+        addTestCase("the size compared with the archive", \ratioTest());
+        addTestCase("files that were written before the error", \writtenTest());
+        addTestCase("directories that are made", \madeDirectoriesTest());
+        addTestCase("files get their names when they are complete", \newFileTest());
+        addTestCase("the archive stays as it is", \unchangedTest());
+        addTestCase("a compressed directory", \directoryTest());
+        addTestCase("all entries at once", \readAllTest());
+        addTestCase("streams", \streamTest());
+        addTestCase("cancelled calls", \cancelTest());
+        addTestCase("data providers", \providerTest());
+        addTestCase("qzip", \qzipTest());
+
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        mkdir(root);
+    }
+
+    globalTearDown() {
+        remove_tree(root);
+    }
+
+    #! removes a directory without following links; the directories can be too deep for a recursive call
+    private static remove_tree(string path) {
+        list<string> dirs = (path,);
+        for (int i = 0; i < dirs.size(); ++i) {
+            Dir d();
+            d.chdir(dirs[i]);
+            foreach string name in (d.list()) {
+                string p = dirs[i] + "/" + name;
+                if (!is_link(p) && is_dir(p)) {
+                    push dirs, p;
+                } else {
+                    unlink(p);
+                }
+            }
+        }
+        map rmdir($1), reverse(dirs);
+    }
+
+    private static writeData(string path, data d) {
+        File f();
+        f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(d);
+        f.close();
+    }
+
+    #! returns a number that is stored with the lowest byte first
+    private static int number(binary data, int offset, int bytes) {
+        int rv;
+        foreach int i in (xrange(bytes)) {
+            rv |= data[offset + i] << (8 * i);
+        }
+        return rv;
+    }
+
+    private string newDir() {
+        string rv = root + "/" + ++count;
+        mkdir(rv);
+        return rv;
+    }
+
+    #! returns the names in a directory
+    private static list<string> names(string path) {
+        Dir d();
+        d.chdir(path);
+        return sort(d.list()) ?? cast<list<string>>(());
+    }
+
+    #! returns an archive with entries of the given sizes
+    private static binary archive(hash<string, int> sizes = Sizes, *string password) {
+        ZipFile zip();
+        foreach hash<auto> i in (sizes.pairIterator()) {
+            hash<ZipAddOptions> opts();
+            if (password) {
+                opts.password = password;
+                opts.encryption_method = ZIP_EM_AES_256;
+            }
+            zip.add(i.key, binary(strmul(i.key[0], i.value)), opts);
+        }
+        return zip.toData();
+    }
+
+    private static ZipLimits limits(string name, int value) {
+        return new ZipLimits(cast<hash<ZipLimitOptions>>({name: value}));
+    }
+
+    #! checks that a call reaches a limit
+    /** @return the argument of the exception
+    */
+    private hash<auto> reached(string limit, int allowed, *string entry, string label, code call) {
+        try {
+            call();
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("ZIP-LIMIT-ERROR", ex.err, label + ": " + ex.desc);
+            assertRegex(sprintf("the limit '%s' is %d$", limit, allowed), ex.desc, label);
+            assertEq((limit, allowed, entry), (ex.arg.limit, ex.arg.allowed, ex.arg.entry), label);
+            assertFalse(exists ex.next, label);
+            return ex.arg;
+        }
+        fail(label + ": no limit was reached");
+        return {};
+    }
+
+    valuesTest() {
+        assertEq(Defaults, (new ZipLimits()).get());
+        assertEq(Defaults, (new ZipFile()).getLimits());
+        binary data = archive();
+        assertEq(Defaults, (new ZipFile(data)).getLimits());
+        foreach string name in (keys Defaults) {
+            hash<ZipLimitOptions> expected = Defaults;
+            expected{name} = 7;
+            assertEq(expected, limits(name, 7).get(), name);
+            assertEq(expected, (new ZipFile(data, False, limits(name, 7))).getLimits(), name);
+            ZipFile zip(data);
+            zip.setLimits(limits(name, 7));
+            assertEq(expected, zip.getLimits(), name);
+            # unrestricted code can raise them
+            zip.setLimits(limits(name, Defaults{name} * 2));
+            assertEq(Defaults{name} * 2, zip.getLimits(){name}, name);
+            foreach int value in ((0, -1, MININT)) {
+                assertThrows("ZIP-ERROR", sprintf("'%s' must be at least 1; got %d", name, value), sub () {
+                    limits(name, value);
+                });
+            }
+        }
+        string path = newDir() + "/a.zip";
+        {
+            ZipFile zip(path, "w", False, limits("max_ratio", 3));
+            assertEq(3, zip.getLimits().max_ratio);
+            zip.add("a", binary("a"));
+            zip.close();
+        }
+        assertEq(4, (new ZipFile(path, "r", False, limits("max_ratio", 4))).getLimits().max_ratio);
+        assertEq(5, (new ZipFile(limits("max_ratio", 5))).getLimits().max_ratio);
+    }
+
+    raiseTest() {
+        binary data = archive();
+        string code = "%requires zip
+            string sub run(code c) {
+                try {
+                    c();
+                    return 'ok';
+                } catch (hash<ExceptionInfo> ex) {
+                    return ex.err;
+                }
+            }
+            string sub make(string name, int value) {
+                return run(sub () { new ZipLimits(cast<hash<ZipLimitOptions>>({name: value})); });
+            }
+            string sub setOwn(data d, string name, int first, int second) {
+                ZipFile zip(d);
+                return run(sub () {
+                    zip.setLimits(new ZipLimits(cast<hash<ZipLimitOptions>>({name: first})));
+                    zip.setLimits(new ZipLimits(cast<hash<ZipLimitOptions>>({name: second})));
+                });
+            }
+            string sub setGiven(ZipFile zip, ZipLimits limits) {
+                return run(sub () { zip.setLimits(limits); });
+            }
+            int sub use(data d, ZipLimits limits) {
+                return (new ZipFile(d, False, limits)).getLimits().max_entries;
+            }";
+        hash<string, Program> programs = {
+            "restricted": new Program(PO_NEW_STYLE | PO_NO_PROCESS_CONTROL),
+            "sandbox": new Program(PO_NEW_STYLE),
+        };
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(False);
+        programs.sandbox.setSandboxManager(sm);
+        foreach hash<auto> i in (programs.pairIterator()) {
+            Program p = i.value;
+            p.parse(code, i.key);
+            foreach string name in (keys Defaults) {
+                string label = i.key + " " + name;
+                assertEq("ok", p.callFunction("make", name, 1), label);
+                assertEq("ok", p.callFunction("make", name, Defaults{name}), label);
+                assertEq("PERMISSION-DENIED", p.callFunction("make", name, Defaults{name} + 1), label);
+                # what it has lowered stays
+                assertEq("ok", p.callFunction("setOwn", data, name, 10, 9), label);
+                assertEq("PERMISSION-DENIED", p.callFunction("setOwn", data, name, 10, 11), label);
+            }
+            # the host's limits are the host's: also higher ones are used, but not to raise those of another object
+            ZipLimits high = limits("max_entries", 300000);
+            assertEq(300000, p.callFunction("use", data, high), i.key);
+            assertEq("PERMISSION-DENIED", p.callFunction("setGiven", new ZipFile(data), high), i.key);
+            assertEq("ok", p.callFunction("setGiven", new ZipFile(data), limits("max_entries", 5)), i.key);
+
+            # code that a host-created object was lent to
+            Program borrower = i.key == "sandbox" ? new Program(PO_NEW_STYLE)
+                : new Program(PO_NEW_STYLE | PO_NO_PROCESS_CONTROL);
+            if (i.key == "sandbox") {
+                borrower.setSandboxManager(sm);
+            }
+            borrower.parse("string sub set(object user, hash<auto> opts) {
+                try {
+                    user.setLimits(cast<hash<ZipLimitOptions>>(opts));
+                    return 'ok';
+                } catch (hash<ExceptionInfo> ex) {
+                    return ex.err;
+                }
+            }", "borrower");
+            ZipFile zip(data);
+            ArchiveUser user(zip);
+            assertEq("ok", borrower.callFunction("set", user, {"max_entries": 100}), i.key);
+            assertEq(100, zip.getLimits().max_entries, i.key);
+            assertEq("PERMISSION-DENIED", borrower.callFunction("set", user, {"max_entries": 101}), i.key);
+            assertEq(100, zip.getLimits().max_entries, i.key);
+            user.setLimits(<ZipLimitOptions>{"max_entries": 300000});
+            assertEq(300000, zip.getLimits().max_entries, "the host raises it");
+        }
+    }
+
+    entriesTest() {
+        binary data = archive();
+        string dir = newDir();
+        string path = dir + "/a.zip";
+        writeData(path, data);
+        hash<string, code> calls = {
+            "entries": auto sub (ZipFile zip) { return zip.entries(); },
+            "count": auto sub (ZipFile zip) { return zip.count(); },
+            "hasEntry": auto sub (ZipFile zip) { return zip.hasEntry("c"); },
+            "getEntry": auto sub (ZipFile zip) { return zip.getEntry("c"); },
+            "read": auto sub (ZipFile zip) { return zip.read("c"); },
+            "readText": auto sub (ZipFile zip) { return zip.readText("c"); },
+            "readAll": auto sub (ZipFile zip) { return zip.readAll(); },
+            "readAll, one": auto sub (ZipFile zip) { return zip.readAll("a"); },
+            "extractAll": auto sub (ZipFile zip) { return zip.extractAll(newDir()); },
+            "extractEntries": auto sub (ZipFile zip) { return zip.extractEntries(newDir(), ("c",)); },
+            "extractEntry": auto sub (ZipFile zip) { return zip.extractEntry("c", newDir() + "/c"); },
+            "verify": auto sub (ZipFile zip) { return zip.verify(); },
+            "openRead": auto sub (ZipFile zip) { return zip.openRead("c").read(1000); },
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            code call = i.value;
+            foreach auto src in ((data, path)) {
+                string label = i.key + ", " + src.type();
+                ZipFile zip = src.typeCode() == NT_BINARY ? new ZipFile(src) : new ZipFile(src);
+                # the count starts again with each call
+                zip.setLimits(limits("max_entries", 3));
+                call(zip);
+                call(zip);
+                zip.setLimits(limits("max_entries", 2));
+                hash<auto> arg = reached("max_entries", 2, NOTHING, label, sub () { call(zip); });
+                assertEq((), arg.written, label);
+                # the object can still be used
+                zip.setLimits(new ZipLimits());
+                call(zip);
+            }
+        }
+        # an entry before the limit is found
+        ZipFile zip(data, False, limits("max_entries", 2));
+        assertEq(200, zip.read("b").size());
+        hash<string, code> statics = {
+            "diff, first": sub (ZipLimits l) { ZipFile::diff(path, dir + "/b.zip", l); },
+            "diff, second": sub (ZipLimits l) { ZipFile::diff(dir + "/b.zip", path, l); },
+            "replaceEntries": sub (ZipLimits l) { ZipFile::replaceEntries(path, NOTHING, ("a",), NOTHING, l); },
+            "recompress": sub (ZipLimits l) {
+                ZipFile::recompress(path, ZIP_CM_STORE, NOTHING, NOTHING, NOTHING, l);
+            },
+        };
+        writeData(dir + "/b.zip", archive({"a": 1}));
+        foreach hash<auto> i in (statics.pairIterator()) {
+            code call = i.value;
+            reached("max_entries", 2, NOTHING, i.key, sub () { call(limits("max_entries", 2)); });
+            assertEq(data, File::readBinaryFile(path), i.key);
+            call(limits("max_entries", 3));
+            writeData(path, data);
+        }
+    }
+
+    entrySizeTest() {
+        foreach *string password in ((NOTHING, "secret")) {
+            ZipFile zip(archive(Sizes, password), False, limits("max_entry_size", 200));
+            if (password) {
+                zip.setPassword(password);
+            }
+            assertEq(200, zip.read("b").size());
+            reached("max_entry_size", 200, "c", "read", sub () { zip.read("c"); });
+            reached("max_entry_size", 200, "c", "readText", sub () { zip.readText("c"); });
+            reached("max_entry_size", 200, "c", "readAll", sub () { zip.readAll(); });
+            assertEq(("a", "b"), keys zip.readAll(("a", "b")));
+            # it is about what is returned in memory
+            assertEq(300, zip.getEntry("c").size);
+            hash<ZipExtractOptions> opts();
+            if (password) {
+                opts.password = password;
+            }
+            zip.extractAll(newDir(), opts);
+            assertEq(300, zip.openRead("c").read(1000).size());
+        }
+    }
+
+    memoryTest() {
+        binary data = archive();
+        # the content of all entries that one call returns, and some memory for each of them
+        ZipFile zip(data, False, limits("max_memory_size", 250));
+        assertEq(200, zip.read("b").size());
+        assertEq(200, zip.read("b").size());
+        reached("max_memory_size", 250, "c", "read", sub () { zip.read("c"); });
+        zip.setLimits(limits("max_memory_size", 2500));
+        reached("max_memory_size", 2500, "c", "readAll", sub () { zip.readAll(); });
+        assertEq(2, zip.readAll(("a", "b")).size());
+
+        zip.setLimits(limits("max_memory_size", 200));
+        assertEq(200, zip.read("b").size(), "exactly the limit");
+        zip.setLimits(limits("max_memory_size", 199));
+        reached("max_memory_size", 199, "b", "read", sub () { zip.read("b"); });
+
+        # the texts of the entries are counted
+        foreach string text in (("name", "comment")) {
+            zip = new ZipFile();
+            foreach int i in (xrange(100)) {
+                zip.add((text == "name" ? strmul("n", 5000) : "") + i, binary("a"), <ZipAddOptions>{
+                    "comment": text == "comment" ? strmul("c", 5000) : "c",
+                });
+            }
+            zip = new ZipFile(zip.toData());
+            zip.setLimits(limits("max_memory_size", 1300000));
+            assertEq(100, zip.entries().size(), text);
+            zip.setLimits(limits("max_memory_size", 700000));
+            try {
+                zip.entries();
+                fail(text);
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq(("ZIP-LIMIT-ERROR", "max_memory_size"), (ex.err, ex.arg.limit), text + ": " + ex.desc);
+            }
+        }
+
+        # the information about all entries, with their names
+        hash<string, int> many = map {sprintf("%s%04d", strmul("n", 1000), $1): 0}, xrange(100);
+        zip = new ZipFile(archive(many));
+        assertEq(100, zip.entries().size());
+        zip.setLimits(limits("max_memory_size", 100000));
+        foreach hash<auto> i in ({
+            "entries": sub () { zip.entries(); },
+            "verify": sub () { zip.verify(); },
+            "readAll": sub () { zip.readAll(); },
+            "extractAll": sub () { zip.extractAll(newDir()); },
+        }.pairIterator()) {
+            try {
+                call_function(i.value);
+                fail(i.key);
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq(("ZIP-LIMIT-ERROR", "max_memory_size"), (ex.err, ex.arg.limit), i.key + ": " + ex.desc);
+            }
+        }
+        assertEq(100, zip.count(), "nothing is kept");
+        # both archives of a comparison
+        string dir = newDir();
+        writeData(dir + "/a.zip", archive(map {"a" + $1: 1}, xrange(10)));
+        ZipFile::diff(dir + "/a.zip", dir + "/a.zip", limits("max_memory_size", 100000));
+        try {
+            ZipFile::diff(dir + "/a.zip", dir + "/a.zip", limits("max_memory_size", 30000));
+            fail("diff");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq(("ZIP-LIMIT-ERROR", "max_memory_size"), (ex.err, ex.arg.limit), ex.desc);
+        }
+
+        # a new archive in memory
+        zip = new ZipFile(limits("max_memory_size", 1000));
+        zip.add("a", binary(strmul("a", 2000)), <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        reached("max_memory_size", 1000, NOTHING, "toData", sub () { zip.toData(); });
+        zip.setLimits(new ZipLimits());
+        assertEq(2000, (new ZipFile(zip.toData())).read("a").size(), "after the limit was raised");
+    }
+
+    totalTest() {
+        binary data = archive();
+        foreach hash<auto> i in ({
+            "readAll": auto sub (ZipFile zip) { return zip.readAll(); },
+            "extractAll": auto sub (ZipFile zip) { return zip.extractAll(newDir()); },
+            "extractEntries": auto sub (ZipFile zip) { return zip.extractEntries(newDir(), ("a", "b", "c")); },
+            "verify": auto sub (ZipFile zip) { return zip.verify(); },
+        }.pairIterator()) {
+            code call = i.value;
+            ZipFile zip(data, False, limits("max_total_size", 600));
+            call(zip);
+            call(zip);
+            zip.setLimits(limits("max_total_size", 599));
+            reached("max_total_size", 599, "c", i.key, sub () { call(zip); });
+        }
+        ZipFile zip(data, False, limits("max_total_size", 299));
+        reached("max_total_size", 299, "c", "read", sub () { zip.read("c"); });
+        reached("max_total_size", 299, "c", "extractEntry", sub () { zip.extractEntry("c", newDir() + "/c"); });
+        assertEq(200, zip.read("b").size());
+
+        # several entries that use the same data are counted each
+        zip = new ZipFile(shared(archive({"a": 1000}), 5), False, limits("max_total_size", 4999));
+        reached("max_total_size", 4999, "4", "shared data", sub () { zip.verify(); });
+        zip.setLimits(limits("max_total_size", 5000));
+        assertEq((True, True, True, True, True), map $1.valid, zip.verify());
+    }
+
+    #! what is read from an archive only to change or to compare it is counted, too
+    totalChangeTest() {
+        string dir = newDir();
+        # the old content of an encrypted entry is read, so that nobody replaces it with a wrong password
+        string path = dir + "/a.zip";
+        binary data = archive({"a": 1000}, "secret");
+        writeData(path, data);
+        code replace = sub (int max) {
+            ZipFile::replaceEntries(path, {"a": binary("new")}, NOTHING, "secret", limits("max_total_size", max));
+        };
+        reached("max_total_size", 999, "a", "replaceEntries", sub () { replace(999); });
+        assertEq(data, File::readBinaryFile(path));
+        replace(1000);
+        ZipFile zip(path);
+        zip.setPassword("secret");
+        assertEq(binary("new"), zip.read("a"));
+
+        # entries without a checksum are compared by their data in both archives
+        binary old = parse_hex_string("0199070001004145");
+        binary data2 = replaceAll(archive({"a": 1000}, "secret"), old, parse_hex_string("0199070002004145"));
+        int size = (new ZipFile(data2)).getEntry("a").compressed_size;
+        writeData(path, data2);
+        writeData(dir + "/b.zip", data2);
+        assertEq((), ZipFile::diff(path, dir + "/b.zip", limits("max_total_size", 2 * size)).modified);
+        reached("max_total_size", 2 * size - 1, "a", "diff", sub () {
+            ZipFile::diff(path, dir + "/b.zip", limits("max_total_size", 2 * size - 1));
+        });
+    }
+
+    #! returns an archive in which several entries use the data of the only one
+    private static binary shared(binary data, int entries) {
+        # the end of the central directory has 22 bytes, with the size and the offset of the directory
+        int end = data.size() - 22;
+        int size = number(data, end + 12, 4);
+        int offset = number(data, end + 16, 4);
+        binary dir = data.substr(offset, size);
+        binary rv = data.substr(0, offset);
+        foreach int i in (xrange(entries)) {
+            # the name of the entry has one character
+            rv += dir.substr(0, 46) + binary(i.toString()) + dir.substr(47);
+        }
+        rv += data.substr(end, 8) + le(entries, 2) + le(entries, 2) + le(entries * size, 4) + le(offset, 4) + le(0, 2);
+        return rv;
+    }
+
+    #! returns a number with the lowest byte first
+    private static binary le(int value, int bytes) {
+        string hex;
+        foreach int i in (xrange(bytes)) {
+            hex += sprintf("%02x", (value >> (8 * i)) & 0xff);
+        }
+        return parse_hex_string(hex);
+    }
+
+    ratioTest() {
+        # small archives can have any ratio
+        ZipFile zip(archive({"a": 1000000}), False, limits("max_ratio", 1));
+        assertEq(1000000, zip.read("a").size());
+
+        # it is compared from 8 GiB on; the same GiB is read nine times
+        string dir = newDir();
+        string file = dir + "/zero";
+        File f();
+        f.open2(file, O_CREAT | O_WRONLY);
+        int gib = 1024 * 1024 * 1024;
+        f.setPos(gib - 1);
+        f.write(binary("\0"));
+        f.close();
+        ZipFile one();
+        one.addFile("a", file, <ZipAddOptions>{"compression_method": ZIP_CM_ZSTD});
+        unlink(file);
+        binary data = one.toData();
+        zip = new ZipFile(shared(data, 8));
+        assertEq(8, zip.verify().size());
+        zip = new ZipFile(shared(data, 9));
+        reached("max_ratio", 200, "8", "verify", sub () { zip.verify(); });
+        # the size of a file is that of all its bytes, so data beside the entries counts, too
+        string path = dir + "/a.zip";
+        f.open2(path, O_CREAT | O_WRONLY);
+        f.setPos(8 * gib / 200 + 1000);
+        f.write(shared(data, 9));
+        f.close();
+        zip = new ZipFile(path);
+        assertEq(200, zip.getLimits().max_ratio);
+        reached("max_ratio", 200, "8", "verify, file", sub () { zip.verify(); });
+        zip.setLimits(limits("max_ratio", 10000000));
+        assertEq(9, zip.verify().size());
+        zip = new ZipFile(shared(data, 9), False, limits("max_ratio", 10000000));
+        assertEq(9, zip.verify().size(), "data in memory has a size, too");
+
+        # all parts of a split archive count
+        hash<string, binary> parts = split(shared(data, 9));
+        path = newDir() + "/a.zip";
+        writeData(path, parts.last);
+        string part = path.substr(0, -3) + "z01";
+        writeData(part, parts.first);
+        zip = new ZipFile(path);
+        assertEq(9, zip.count());
+        reached("max_ratio", 200, "8", "verify, split", sub () { zip.verify(); });
+        f.open2(part, O_WRONLY);
+        f.setPos(8 * gib / 200 + 10 * gib / 200);
+        f.write(binary("\0"));
+        f.close();
+        assertEq(9, (new ZipFile(path)).verify().size());
+    }
+
+    #! returns the two parts of an archive: the entries, and their directory
+    private static hash<string, binary> split(binary data) {
+        int end = data.size() - 22;
+        int offset = number(data, end + 16, 4);
+        int entries = number(data, end + 10, 2);
+        binary dir;
+        for (int pos = offset; pos < end;) {
+            int size = 46 + number(data, pos + 28, 2) + number(data, pos + 30, 2) + number(data, pos + 32, 2);
+            # the first part begins with a mark of 4 bytes
+            dir += data.substr(pos, 42) + le(number(data, pos + 42, 4) + 4, 4) + data.substr(pos + 46, size - 46);
+            pos += size;
+        }
+        return {
+            "first": parse_hex_string("504b0708") + data.substr(0, offset),
+            "last": dir + parse_hex_string("504b0506") + le(1, 2) + le(1, 2) + le(entries, 2) + le(entries, 2)
+                + le(dir.size(), 4) + le(0, 4) + le(0, 2),
+        };
+    }
+
+    writtenTest() {
+        ZipFile zip();
+        zip.addDirectory("d");
+        zip.add("d/a", binary("aaaa"));
+        zip.add("e/b", binary("bbbb"));
+        zip.add("c", binary("cccc"));
+        zip = new ZipFile(zip.toData(), False, limits("max_total_size", 9));
+        string dir = newDir();
+        hash<auto> arg = reached("max_total_size", 9, "c", "extractAll", sub () { zip.extractAll(dir + "/x"); });
+        assertEq(sort((dir + "/x", dir + "/x/d", dir + "/x/d/a", dir + "/x/e", dir + "/x/e/b")), sort(arg.written));
+        assertEq(("d", "e"), names(dir + "/x"));
+        assertEq(("a",), names(dir + "/x/d"));
+        # what was there is not in the list
+        zip.setLimits(limits("max_total_size", 3));
+        arg = reached("max_total_size", 3, "d/a", "again", sub () {
+            zip.extractAll(dir + "/x", <ZipExtractOptions>{"overwrite": True});
+        });
+        assertEq((), arg.written);
+        assertEq("aaaa", File::readTextFile(dir + "/x/d/a"), "the old file stays");
+        assertEq(("a",), names(dir + "/x/d"));
+        assertThrows("ZIP-LIMIT-ERROR", sub () { zip.extractEntry("c", dir + "/y/c"); });
+        assertEq((), (select names(dir), $1 == "c"));
+    }
+
+    madeDirectoriesTest() {
+        ZipFile zip();
+        zip.addDirectory("0");
+        zip.add("0/a/a/b", binary("x"));
+        zip.add("1/a/b", binary("x"));
+        zip.add("1/a/c", binary("x"));
+        binary data = zip.toData();
+        # four entries, three and two directories for them
+        string dir = newDir() + "/x";
+        (new ZipFile(data, False, limits("max_entries", 9))).extractAll(dir);
+        assertEq(("0", "1"), names(dir));
+        # directories that are there are not counted
+        (new ZipFile(data, False, limits("max_entries", 4))).extractAll(dir, <ZipExtractOptions>{"overwrite": True});
+        dir = newDir() + "/x";
+        hash<auto> arg = reached("max_entries", 8, "1/a/b", "extractAll", sub () {
+            (new ZipFile(data, False, limits("max_entries", 8))).extractAll(dir);
+        });
+        assertEq(sort((dir, dir + "/0", dir + "/0/a", dir + "/0/a/a", dir + "/0/a/a/b", dir + "/1")),
+            sort(arg.written));
+        # the one that is too many is not made
+        assertEq((), names(dir + "/1"));
+
+        # their paths count for the memory
+        zip = new ZipFile();
+        string name = strmul("d/", 1000) + "f";
+        zip.add(name, binary("x"));
+        data = zip.toData();
+        dir = newDir() + "/x";
+        reached("max_memory_size", 2000000, name, "paths", sub () {
+            (new ZipFile(data, False, limits("max_memory_size", 2000000))).extractAll(dir);
+        });
+        dir = newDir() + "/x";
+        (new ZipFile(data, False, limits("max_memory_size", 2500000))).extractAll(dir);
+        assertEq(("d",), names(dir));
+
+        # longer than a path can be; nothing is written
+        foreach string path in ((strmul("d/", 30000) + "f", strmul("d/", 2100) + "f")) {
+            zip = new ZipFile();
+            zip.add("first", binary("x"));
+            zip.add(path, binary("x"));
+            data = zip.toData();
+            dir = newDir() + "/x";
+            assertThrows("ZIP-ERROR", "the system allows less than", sub () { (new ZipFile(data)).extractAll(dir); });
+            assertFalse(is_dir(dir));
+            assertEq(("first", path), map $1.name, (new ZipFile(data)).entries());
+        }
+        # the longest path: the system counts the NUL at its end
+        dir = newDir();
+        int max = PlatformOS == "Darwin" ? 1024 : 4096;
+        int left = max - 1 - dir.size() - 1;
+        name = (left % 2 ? "" : "d") + strmul("d/", (left - 1) / 2) + "f";
+        zip = new ZipFile();
+        zip.add(name, binary("x"));
+        assertEq(max - 1, dir.size() + 1 + name.size());
+        (new ZipFile(zip.toData())).extractAll(dir);
+        assertEq("x", File::readTextFile(dir + "/" + name));
+        zip = new ZipFile();
+        zip.add("d" + name, binary("x"));
+        data = zip.toData();
+        assertThrows("ZIP-ERROR", "has " + max + " bytes", sub () { (new ZipFile(data)).extractAll(dir); });
+    }
+
+    newFileTest() {
+        string dir = newDir();
+        binary data = archive({"a": 100000});
+        # damaged content
+        int pos = 40;
+        binary damaged = data.substr(0, pos) + binary("x") + data.substr(pos + 1);
+        writeData(dir + "/a", "old");
+        chmod(dir + "/a", 0600);
+        ZipFile bad(damaged);
+        assertThrows("ZIP-ERROR", sub () { bad.extractAll(dir, <ZipExtractOptions>{"overwrite": True}); });
+        assertThrows("ZIP-ERROR", sub () { bad.extractEntry("a", dir + "/a"); });
+        assertEq("old", File::readTextFile(dir + "/a"));
+        assertEq(("a",), names(dir));
+        # a file that is there stays without the option
+        ZipFile good(data);
+        hash<ZipExtractResult> h = good.extractAll(dir);
+        assertEq(((), (dir + "/a",)), (h.extracted, h.skipped));
+        assertEq("old", File::readTextFile(dir + "/a"));
+        # a link is replaced, not followed
+        writeData(dir + "/target", "target");
+        unlink(dir + "/a");
+        symlink("target", dir + "/a");
+        good.extractAll(dir, <ZipExtractOptions>{"overwrite": True});
+        assertFalse(is_link(dir + "/a"));
+        assertEq(100000, hstat(dir + "/a").size);
+        assertEq("target", File::readTextFile(dir + "/target"));
+        assertEq(("a", "target"), names(dir));
+        # a file that is read while it is replaced keeps its content
+        File f();
+        f.open2(dir + "/a");
+        good.extractAll(dir, <ZipExtractOptions>{"overwrite": True});
+        assertEq(100000, f.readBinary(-1).size());
+    }
+
+    unchangedTest() {
+        string dir = newDir();
+        string path = dir + "/a.zip";
+        binary data = archive({"a": 5000, "b": 6000, "c": 7000});
+        writeData(path, data);
+        hash<string, code> calls = {
+            "replaceEntries": sub (ZipLimits l) {
+                ZipFile::replaceEntries(path, {"new": binary("x")}, ("a",), NOTHING, l);
+            },
+            "recompress": sub (ZipLimits l) {
+                ZipFile::recompress(path, ZIP_CM_STORE, NOTHING, NOTHING, NOTHING, l);
+            },
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            code call = i.value;
+            hash<auto> arg = reached("max_total_size", 20, i.key == "recompress" ? "a" : "b", i.key, sub () {
+                call(limits("max_total_size", 20));
+            });
+            assertEq((), arg.written, i.key);
+            assertEq(data, File::readBinaryFile(path), i.key);
+            assertEq(("a.zip",), names(dir), i.key);
+        }
+        # entries that are not changed are copied as they are, so their size in the archive counts
+        ZipFile::replaceEntries(path, NOTHING, ("a",), NOTHING, limits("max_total_size", 200));
+        assertEq((6000, 7000), map $1.size(), (new ZipFile(path)).readAll().iterator());
+    }
+
+    #! returns an archive whose central directory is compressed
+    private static binary packedDirectory(binary data, int size) {
+        int end = data.size() - 22;
+        int offset = number(data, end + 16, 4);
+        int entries = number(data, end + 10, 2);
+        binary dir = data.substr(offset, end - offset);
+        while (dir.size() < size) {
+            dir += binary(strmul("\0", min(size - dir.size(), 1024 * 1024)));
+        }
+        ZipFile inner();
+        inner.add("__cdcd__", dir);
+        binary packed = inner.toData();
+        int packed_end = packed.size() - 22;
+        int packed_offset = number(packed, packed_end + 16, 4);
+        # the entry has the number of entries in an extra field
+        binary extra = le(0xcdcd, 2) + le(8, 2) + le(entries, 8);
+        binary header = packed.substr(packed_offset, packed_end - packed_offset);
+        int name = number(header, 28, 2);
+        header = header.substr(0, 30) + le(extra.size() + number(header, 30, 2), 2) + header.substr(32, 10)
+            + le(offset, 4) + header.substr(46, name) + extra + header.substr(46 + name);
+        return data.substr(0, offset) + packed.substr(0, packed_offset) + header + parse_hex_string("504b0506")
+            + le(0, 4) + le(1, 2) + le(1, 2) + le(header.size(), 4) + le(offset + packed_offset, 4) + le(0, 2);
+    }
+
+    directoryTest() {
+        binary data = packedDirectory(archive(), 0);
+        ZipFile zip(data);
+        assertEq(("a", "b", "c"), map $1.name, zip.entries());
+        assertEq(300, zip.read("c").size());
+        binary large = packedDirectory(archive(), 5000000);
+        reached("max_memory_size", 4000000, NOTHING, "data", sub () {
+            new ZipFile(large, False, limits("max_memory_size", 4000000));
+        });
+        reached("max_memory_size", 4000000, NOTHING, "data, recover", sub () {
+            new ZipFile(large, True, limits("max_memory_size", 4000000));
+        });
+        string path = newDir() + "/a.zip";
+        writeData(path, large);
+        reached("max_memory_size", 4000000, NOTHING, "file", sub () {
+            new ZipFile(path, "r", False, limits("max_memory_size", 4000000));
+        });
+        reached("max_memory_size", 4000000, NOTHING, "recompress", sub () {
+            ZipFile::recompress(path, ZIP_CM_STORE, NOTHING, NOTHING, NOTHING, limits("max_memory_size", 4000000));
+        });
+        assertEq(large, File::readBinaryFile(path));
+        assertEq(3, (new ZipFile(path)).count());
+        # each archive of a comparison
+        string small = path + "-small";
+        writeData(small, data);
+        reached("max_memory_size", 4000000, NOTHING, "diff, first", sub () {
+            ZipFile::diff(path, small, limits("max_memory_size", 4000000));
+        });
+        reached("max_memory_size", 4000000, NOTHING, "diff, second", sub () {
+            ZipFile::diff(small, path, limits("max_memory_size", 4000000));
+        });
+        # exactly the limit
+        new ZipFile(large, False, limits("max_memory_size", 5000000));
+        reached("max_memory_size", 4999999, NOTHING, "one byte less", sub () {
+            new ZipFile(large, False, limits("max_memory_size", 4999999));
+        });
+    }
+
+    readAllTest() {
+        ZipFile zip();
+        zip.addDirectory("dir");
+        zip.add("dir/b", binary("bb"));
+        zip.add("a", binary("aa"));
+        zip.add("empty", binary());
+        zip.add("ä", binary("ää"));
+        zip = new ZipFile(zip.toData());
+        hash<string, binary> all = {
+            "dir/b": binary("bb"),
+            "a": binary("aa"),
+            "empty": binary(),
+            "ä": binary("ää"),
+        };
+        assertEq(all, zip.readAll());
+        assertEq(keys all, keys zip.readAll(), "the order of the archive");
+        assertEq({"a": binary("aa")}, zip.readAll("a"));
+        assertEq(all{"dir/b", "ä"}, zip.readAll(("ä", "dir/b", "none", "dir/")));
+        assertEq({}, zip.readAll(()));
+        assertEq({}, zip.readAll("none"));
+
+        # the first entry of several with the same name, as with read()
+        binary data = archive({"x1": 10, "y2": 20});
+        binary twice = binary(replaceAll(data, binary("y2"), binary("x1")));
+        zip = new ZipFile(twice);
+        assertEq(2, zip.count());
+        assertEq(zip.read("x1"), zip.readAll().x1);
+        assertEq(10, zip.readAll().x1.size());
+
+        # names are compared exactly, but a backslash is a slash
+        zip = new ZipFile(archive({"dir/B": 3}));
+        foreach string name in (("dir/B", "dir\\B")) {
+            assertTrue(zip.hasEntry(name), name);
+            assertEq(3, zip.read(name).size(), name);
+        }
+        foreach string name in (("dir/b", "B", "dir/", "dir/B/", "")) {
+            assertFalse(zip.hasEntry(name), name);
+            assertThrows("ZIP-ERROR", "not found", sub () { zip.read(name); });
+        }
+
+        zip = new ZipFile(archive({"a": 5}, "secret"));
+        assertThrows("ZIP-PASSWORD-ERROR", \zip.readAll());
+        assertEq({}, zip.readAll("b"));
+        zip.setPassword("wrong");
+        assertThrows("ZIP-PASSWORD-ERROR", \zip.readAll());
+        zip.setPassword("secret");
+        assertEq({"a": binary("aaaaa")}, zip.readAll());
+        zip.close();
+        assertThrows("ZIP-ERROR", \zip.readAll());
+    }
+
+    private static binary replaceAll(binary data, binary from, binary to) {
+        string hex = data.toHex();
+        string f = from.toHex();
+        string t = to.toHex();
+        string rv;
+        for (int i = 0; i < hex.size(); i += 2) {
+            if (hex.substr(i, f.size()) == f) {
+                rv += t;
+                i += f.size() - 2;
+            } else {
+                rv += hex.substr(i, 2);
+            }
+        }
+        return parse_hex_string(rv);
+    }
+
+    streamTest() {
+        ZipFile zip(archive({"a": 1000, "b": 1000}), False, limits("max_total_size", 1500));
+        ZipInputStream is = zip.openRead("a");
+        # the limits are those of the time when it was opened
+        zip.setLimits(limits("max_total_size", 500));
+        assertEq(1000, is.read(2000).size());
+        assertEq(NOTHING, is.read(1));
+        ZipInputStream is3 = zip.openRead("a");
+        assertEq(400, is3.read(400).size());
+        reached("max_total_size", 500, "a", "stream", sub () {
+            while (exists is3.read(100)) {
+            }
+        });
+        # a read gets all that it asks for, and no more, also if it is large
+        binary data;
+        foreach int i in (xrange(300)) {
+            data += binary(sprintf("%016d", i) + strmul(chr(65 + i % 26), 10000));
+        }
+        zip = new ZipFile();
+        zip.add("a", data);
+        zip = new ZipFile(zip.toData());
+        assertEq(data, zip.openRead("a").read(data.size()));
+        ZipInputStream part = zip.openRead("a");
+        assertEq(data.substr(0, 2500000), part.read(2500000));
+        assertEq(data.substr(2500000), part.read(data.size()));
+        # an empty entry is checked, too
+        zip = new ZipFile(archive({"a": 0}));
+        assertEq(NOTHING, zip.openRead("a").read(10));
+        assertEq(-1, zip.openRead("a").peek());
+    }
+
+    cancelTest() {
+        string dir = newDir();
+        string path = dir + "/a.zip";
+        # large entries that are skipped or read
+        ZipFile zip();
+        zip.add("big", binary(strmul("0123456789", 3000000)));
+        zip.add("small", binary("x"));
+        binary data = zip.toData();
+        writeData(path, data);
+        zip = new ZipFile(path);
+        ZipFile streamed(path);
+        *ZipInputStream stream;
+        hash<string, code> calls = {
+            "entries": sub () { zip.entries(); },
+            "count": sub () { zip.count(); },
+            "hasEntry": sub () { zip.hasEntry("small"); },
+            "read": sub () { zip.read("big"); },
+            "readAll": sub () { zip.readAll(); },
+            "verify": sub () { zip.verify(); },
+            "extractAll": sub () { zip.extractAll(dir + "/x"); },
+            "openRead": sub () { zip.openRead("big").read(30000000); },
+            # opened by the thread before it is cancelled
+            "stream": sub () { stream.read(30000000); },
+            "diff": sub () { ZipFile::diff(path, path); },
+            "replaceEntries": sub () { ZipFile::replaceEntries(path, NOTHING, ("small",)); },
+            "recompress": sub () { ZipFile::recompress(path, ZIP_CM_STORE); },
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            code call = i.value;
+            Counter started(1);
+            Counter never(1);
+            Counter done(1);
+            string result = "done";
+            int tid = background sub () {
+                on_exit done.dec();
+                on_exit stream = NOTHING;
+                try {
+                    if (i.key == "stream") {
+                        stream = streamed.openRead("big");
+                    }
+                    started.dec();
+                    never.waitForZero();
+                } catch (hash<ExceptionInfo> ex) {
+                    try {
+                        call();
+                    } catch (hash<ExceptionInfo> ex1) {
+                        result = ex1.err;
+                    }
+                }
+            }();
+            started.waitForZero();
+            # the thread is cancelled before the call, so the call is stopped at its first check
+            cancel_thread(tid);
+            done.waitForZero();
+            assertEq("THREAD-CANCELLED", result, i.key);
+            assertEq(data, File::readBinaryFile(path), i.key);
+            assertEq((), (select names(dir), $1 != "a.zip" && $1 != "x"), i.key);
+        }
+        assertEq(2, zip.count(), "the object can still be used");
+    }
+
+    providerTest() {
+        binary data = archive();
+        string dir = newDir();
+        string path = dir + "/a.zip";
+        writeData(path, data);
+        hash<string, hash<auto>> requests = {
+            "archive/list": {"data": data},
+            "archive/info": {"data": data},
+            "archive/verify": {"data": data},
+            "archive/extract": {"data": data, "destination": dir + "/x"},
+            "archive/replace": {"archive_path": path, "replacements": {}, "delete_names": ("a",)},
+            "file/extract": {"archive_data": data, "entry_name": "c"},
+            "data/decompress": {"data": data},
+        };
+        foreach hash<auto> i in (requests.pairIterator()) {
+            AbstractDataProvider dp = DataProvider::getFactoryObjectFromString("zip{max_entries=2}/" + i.key);
+            reached("max_entries", 2, NOTHING, i.key, sub () { dp.doRequest(i.value); });
+            assertEq(data, File::readBinaryFile(path), i.key);
+            dp = DataProvider::getFactoryObjectFromString("zip{max_entries=3}/" + i.key);
+            dp.doRequest(i.value);
+            writeData(path, data);
+            # with a path instead of data
+            if (i.value.data || i.value.archive_data) {
+                dp = DataProvider::getFactoryObjectFromString("zip{max_entries=2}/" + i.key);
+                hash<auto> req = (i.value - ("data", "archive_data"))
+                    + {(i.key =~ /^archive/ ? "input_path" : "archive_path"): path};
+                reached("max_entries", 2, NOTHING, i.key + ", path", sub () { dp.doRequest(req); });
+            }
+            # the requests have no option for it
+            foreach string name in (keys Defaults) {
+                assertFalse(exists dp.getRequestType().getFields(){name}, i.key + ": " + name);
+            }
+        }
+        # archives that are returned as data
+        foreach string name in (("archive/create", "data/compress")) {
+            AbstractDataProvider dp = DataProvider::getFactoryObjectFromString("zip{max_memory_size=100}/" + name);
+            reached("max_memory_size", 100, NOTHING, name, sub () {
+                dp.doRequest({"entries": (<auto>{"name": "a", "data": binary("a")},)});
+            });
+        }
+
+        assertEq(sort(keys Defaults), sort(keys ZipDataProvider::ZipDataProvider::ProviderInfo.constructor_options));
+        assertThrows("OPTION-VALUE-ERROR", sub () { new ZipDataProvider::ZipDataProvider({"max_ratio": "x"}); });
+        assertThrows("ZIP-ERROR", "at least 1", sub () { new ZipDataProvider::ZipDataProvider({"max_ratio": 0}); });
+        # for the host's provider, the limits are the host's; restricted code cannot raise them for its own
+        AbstractDataProvider high = DataProvider::getFactoryObjectFromString("zip{max_entries=300000}/archive");
+        Program p(PO_NEW_STYLE | PO_NO_PROCESS_CONTROL);
+        p.parse("%requires DataProvider
+            int sub countEntries(AbstractDataProvider dp, data d) {
+                return dp.getChildProviderEx('list').doRequest({'data': d}).count;
+            }
+            string sub make(string options) {
+                try {
+                    DataProvider::getFactoryObjectFromString('zip{' + options + '}/archive/list');
+                    return 'ok';
+                } catch (hash<ExceptionInfo> ex) {
+                    return ex.err;
+                }
+            }", "restricted");
+        assertEq(3, p.callFunction("countEntries", high, data));
+        assertEq("ok", p.callFunction("make", "max_entries=5"));
+        assertEq("PERMISSION-DENIED", p.callFunction("make", "max_entries=300000"));
+
+        # the entries of a request are read in one pass
+        AbstractDataProvider dp = DataProvider::getFactoryObjectFromString("zip{max_total_size=600}/data/decompress");
+        assertEq((100, 200, 300), map $1.size(), dp.doRequest({"data": data}).entries.iterator());
+        hash<auto> h = dp.doRequest({"data": data, "entry_names": ("c", "none")});
+        assertEq((("c",), 1), (keys h.entries, h.entry_count));
+        h = dp.doRequest({"data": data, "include_patterns": ("none",)});
+        assertEq(({}, 0), (h.entries, h.entry_count));
+    }
+
+    qzipTest() {
+        string dir = newDir();
+        string path = dir + "/a.zip";
+        binary data = archive();
+        writeData(path, data);
+        string qzip = get_script_dir() + "/../bin/qzip";
+        hash<string, string> commands = {
+            "list": path,
+            "info": path,
+            "verify": path,
+            "extract": "-d " + dir + "/x " + path,
+            "diff": path + " " + path,
+            "delete": path + " a",
+            "recompress": "-c store " + path,
+        };
+        foreach hash<auto> i in (commands.pairIterator()) {
+            string cmd = sprintf("qore %s %s -C --limit %%s %s 2>&1", qzip, i.key, i.value);
+            string out = backquote(sprintf(cmd, "max_entries=2"));
+            assertRegex("ERROR: the archive has too many entries; the limit 'max_entries' is 2", out, i.key);
+            assertEq(data, File::readBinaryFile(path), i.key);
+            out = backquote(sprintf(cmd, "max_entries=1K"));
+            assertNRegex("ERROR", out, i.key);
+            writeData(path, data);
+        }
+        foreach string arg in (("max_entries", "max_entries=", "max_entries=x", "max_entries=-1", "max_other=1",
+            "max_entries=1KK")) {
+            assertRegex("ERROR: invalid limit '" + arg, backquote(sprintf("qore %s list -C --limit %s %s 2>&1", qzip,
+                arg, path)), arg);
+        }
+        foreach hash<auto> i in ({"K": 1024, "M": 1024 * 1024, "G": 1024 * 1024 * 1024}.pairIterator()) {
+            # the entry has one byte more than the unit; the largest one would take too long to make
+            string limit = sprintf("max_total_size=%d%s", i.key == "K" ? 1 : 0, i.key);
+            string out = backquote(sprintf("qore %s verify -C --limit %s %s 2>&1", qzip, limit, path));
+            if (i.key == "K") {
+                assertNRegex("ERROR", out);
+            } else {
+                assertRegex("'max_total_size' must be at least 1", out, i.key);
+            }
+        }
+        writeData(path, archive({"a": 1025}));
+        assertRegex("the limit 'max_total_size' is 1024", backquote(sprintf(
+            "qore %s verify -C --limit max_total_size=1K %s 2>&1", qzip, path)));
+        writeData(path, archive({"a": 1048577}));
+        assertRegex("the limit 'max_total_size' is 1048576", backquote(sprintf(
+            "qore %s verify -C --limit max_total_size=1M %s 2>&1", qzip, path)));
+    }
+}

@@ -28,6 +28,7 @@
 #include "QoreZipFile.h"
 #include "ZipInputStream.h"
 #include "ZipOutputStream.h"
+#include "QC_ZipLimits.h"
 #include "QC_ZipInputStream.h"
 #include "QC_ZipOutputStream.h"
 
@@ -245,8 +246,8 @@ hashdecl Qore::Zip::ZipExtractOptions {
     *string password;
 
     //! If True, overwrite existing files during extraction (default: False)
-    /** An existing file is removed before the entry is written: if the entry cannot be read (for example, for a wrong
-        checksum or password), neither the old nor the new file is there after the call.
+    /** An existing file is replaced when the whole entry was written: if the entry cannot be read (for example, for a
+        wrong checksum or password), the old file stays.
     */
     *bool overwrite;
 
@@ -355,6 +356,10 @@ zip.close();
     in other threads wait. While an \c entry_callback runs, other calls are possible, also in the callback itself, but
     the archive cannot be closed. For reading in parallel, use a ZipFile object for each thread. An archive has one read
     position, which limits the use of streams: see @ref ZipInputStream.
+
+    @par Limits
+    Each call that reads an archive ends with \c ZIP-LIMIT-ERROR when the archive has too many entries, or its content
+    is too large; see @ref ziplimits.
 */
 qclass ZipFile [arg=QoreZipFile* zf; ns=Qore::Zip];
 
@@ -362,10 +367,13 @@ qclass ZipFile [arg=QoreZipFile* zf; ns=Qore::Zip];
 /** @param path the path to the ZIP archive file
     @param mode the open mode: \c "r" for read, \c "w" for write (create/overwrite), \c "a" for append
     @param recover if True, enable recovery mode to read archives with corrupted central directories
+    @param limits the limits for each call that reads the archive; the defaults are used if they are not given
 
     @throw ZIP-ERROR error opening the archive
+    @throw ZIP-LIMIT-ERROR the archive has a compressed directory that is too large; see @ref ziplimits
 */
-ZipFile::constructor(string path, string mode = "r", *bool recover) [dom=FILESYSTEM;flags=NAMED_ARGS] {
+ZipFile::constructor(string path, string mode = "r", *bool recover,
+    *ZipLimits[QoreZipLimits] limits) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     ZipMode zm = ZIP_MODE_READ;
     if (mode->empty() || mode->c_str()[0] == 'r') {
         zm = ZIP_MODE_READ;
@@ -378,7 +386,8 @@ ZipFile::constructor(string path, string mode = "r", *bool recover) [dom=FILESYS
         return;
     }
 
-    ReferenceHolder<QoreZipFile> holder(new QoreZipFile(path->c_str(), zm, xsink, (bool)recover), xsink);
+    ReferenceHolder<QoreZipFile> holder(new QoreZipFile(path->c_str(), zm,
+        limits ? limits->values : ZipLimitValues(), xsink, (bool)recover), xsink);
     if (*xsink) {
         return;
     }
@@ -388,14 +397,17 @@ ZipFile::constructor(string path, string mode = "r", *bool recover) [dom=FILESYS
 //! Creates a ZipFile object from binary data (in-memory archive)
 /** @param data binary data containing a ZIP archive
     @param recover if True, enable recovery mode to read archives with corrupted central directories
+    @param limits the limits for each call that reads the archive; the defaults are used if they are not given
 
     @note The reader retains the input until closed. Temporary binary values are supported;
     later changes to the caller's binary do not alter the reader's archive.
 
     @throw ZIP-ERROR error parsing the archive data
+    @throw ZIP-LIMIT-ERROR the archive has a compressed directory that is too large; see @ref ziplimits
 */
-ZipFile::constructor(binary data, *bool recover) [flags=NAMED_ARGS] {
-    ReferenceHolder<QoreZipFile> holder(new QoreZipFile(data, xsink, (bool)recover), xsink);
+ZipFile::constructor(binary data, *bool recover, *ZipLimits[QoreZipLimits] limits) [flags=NAMED_ARGS] {
+    ReferenceHolder<QoreZipFile> holder(new QoreZipFile(data, limits ? limits->values : ZipLimitValues(),
+        xsink, (bool)recover), xsink);
     if (*xsink) {
         return;
     }
@@ -406,7 +418,20 @@ ZipFile::constructor(binary data, *bool recover) [flags=NAMED_ARGS] {
 /** Use toData() to get the archive as binary data after adding entries.
 */
 ZipFile::constructor() {
-    ReferenceHolder<QoreZipFile> holder(new QoreZipFile(xsink), xsink);
+    ReferenceHolder<QoreZipFile> holder(new QoreZipFile(ZipLimitValues(), xsink), xsink);
+    if (*xsink) {
+        return;
+    }
+    self->setPrivate(CID_ZIPFILE, holder.release());
+}
+
+//! Creates an empty in-memory ZIP archive for writing with the given limits
+/** @param limits the limits for @ref toData()
+
+    @since %zip 1.3
+*/
+ZipFile::constructor(ZipLimits[QoreZipLimits] limits) [flags=NAMED_ARGS] {
+    ReferenceHolder<QoreZipFile> holder(new QoreZipFile(limits->values, xsink), xsink);
     if (*xsink) {
         return;
     }
@@ -447,6 +472,8 @@ nothing ZipFile::close() {
     @throw ZIP-ERROR error getting archive data, or archive not in memory mode
     @throw ZIP-ERROR a stream of the archive is not finished, or a callback of an extraction runs; the archive stays open
         in this case
+    @throw ZIP-LIMIT-ERROR the data is larger than \c max_memory_size (see @ref ziplimits); it can be read after the
+    limit was raised
 */
 binary ZipFile::toData() {
     return zf->toData(xsink);
@@ -456,6 +483,7 @@ binary ZipFile::toData() {
 /** @return a list of @ref Qore::Zip::ZipEntryInfo hashes describing each entry
 
     @throw ZIP-ERROR error reading archive entries
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 */
 list<hash<ZipEntryInfo>> ZipFile::entries() {
     return zf->entries(xsink);
@@ -465,6 +493,7 @@ list<hash<ZipEntryInfo>> ZipFile::entries() {
 /** @return the number of entries
 
     @throw ZIP-ERROR error reading archive
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 */
 int ZipFile::count() {
     return zf->count(xsink);
@@ -476,6 +505,7 @@ int ZipFile::count() {
     @return True if the entry exists, False otherwise
 
     @throw ZIP-ERROR error reading archive
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 */
 bool ZipFile::hasEntry(string name) [flags=NAMED_ARGS] {
     return zf->hasEntry(name->c_str(), xsink);
@@ -489,9 +519,36 @@ bool ZipFile::hasEntry(string name) [flags=NAMED_ARGS] {
     @throw ZIP-ERROR error reading entry or entry not found, or the size or the checksum of the content is wrong
     @throw ZIP-PASSWORD-ERROR the entry is encrypted, and there is no password, the password is wrong, or the data is
         damaged
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 */
 binary ZipFile::read(string name) [flags=NAMED_ARGS] {
     return zf->read(name->c_str(), xsink);
+}
+
+//! Reads several entries, or all, from the archive as binary data
+/** The archive is read once from the start to its end, so this is faster than many calls of @ref read().
+
+    @param names the names of the entries to read; names that are not in the archive are ignored. If it is not given,
+    all entries are read
+
+    @return the content of the entries by their names, in the order of the archive. Directories are not in it. If there
+    are several entries of the same name, the first one is in it, as with @ref read()
+
+    @par Example:
+    @code{.py}
+ZipFile zip("archive.zip", "r");
+hash<string, binary> files = zip.readAll(("readme.txt", "src/main.cpp"));
+    @endcode
+
+    @throw ZIP-ERROR error reading the archive, or the size or the checksum of the content of an entry is wrong
+    @throw ZIP-PASSWORD-ERROR an entry to read is encrypted, and there is no password, the password is wrong, or its
+        data is damaged
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
+
+    @since %zip 1.3
+*/
+hash<string, binary> ZipFile::readAll(*softlist<string> names) [flags=NAMED_ARGS] {
+    return zf->readAll(names, xsink);
 }
 
 //! Reads an entry from the archive as text
@@ -503,6 +560,7 @@ binary ZipFile::read(string name) [flags=NAMED_ARGS] {
     @throw ZIP-ERROR error reading entry or entry not found, or the size or the checksum of the content is wrong
     @throw ZIP-PASSWORD-ERROR the entry is encrypted, and there is no password, the password is wrong, or the data is
         damaged
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 */
 string ZipFile::readText(string name, *string encoding) [flags=NAMED_ARGS] {
     return zf->readText(name->c_str(), encoding ? encoding->c_str() : nullptr, xsink);
@@ -514,6 +572,7 @@ string ZipFile::readText(string name, *string encoding) [flags=NAMED_ARGS] {
     @return a @ref Qore::Zip::ZipEntryInfo hash describing the entry
 
     @throw ZIP-ERROR error reading entry or entry not found
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 */
 hash<ZipEntryInfo> ZipFile::getEntry(string name) [flags=NAMED_ARGS] {
     return zf->getEntry(name->c_str(), xsink);
@@ -570,6 +629,7 @@ nothing ZipFile::addDirectory(string name) [flags=NAMED_ARGS] {
     @return a list of @ref Qore::Zip::ZipVerifyResult hashes with per-entry verification results
 
     @throw ZIP-ERROR error reading archive
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 
     @par Example:
     @code{.py}
@@ -613,6 +673,7 @@ list<hash<ZipVerifyResult>> ZipFile::verify(*hash<ZipExtractOptions> opts) {
     @throw ZIP-ERROR error extracting archive
     @throw ZIP-SECURITY-ERROR the name, the place or the link target of an entry is refused
     @throw ZIP-PASSWORD-ERROR one or more entries are encrypted but no password was supplied
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 */
 hash<ZipExtractResult> ZipFile::extractAll(string destPath, *hash<ZipExtractOptions> opts) [dom=FILESYSTEM] {
     return zf->extractAll(destPath->c_str(), opts, xsink);
@@ -630,6 +691,7 @@ hash<ZipExtractResult> ZipFile::extractAll(string destPath, *hash<ZipExtractOpti
 
     @throw ZIP-ERROR error extracting archive
     @throw ZIP-SECURITY-ERROR the name, the place or the link target of an entry is refused
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 
     @par Example:
     @code{.py}
@@ -652,6 +714,7 @@ list<string> ZipFile::extractEntries(string destPath, list<string> entryNames, *
 
     @throw ZIP-ERROR error extracting entry or entry not found
     @throw ZIP-SECURITY-ERROR the name of the entry is refused, or the entry is a symbolic link
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 */
 nothing ZipFile::extractEntry(string name, string destPath) [dom=FILESYSTEM] {
     zf->extractEntry(name->c_str(), destPath->c_str(), xsink);
@@ -688,6 +751,7 @@ nothing ZipFile::addPath(string path, *string root_path, *hash<ZipAddOptions> op
         the encryption method of the entry; it is not needed for entries that are copied or deleted. For an entry
         without content that has the traditional encryption, one of 256 wrong passwords is accepted, and the new
         content is encrypted with it: the format has only one byte to check there
+    @param limits the limits for the call; the defaults are used if they are not given
 
     @return a hash with \c success (bool), \c replaced_count, \c deleted_count, and
         \c copied_count fields
@@ -695,6 +759,7 @@ nothing ZipFile::addPath(string path, *string root_path, *hash<ZipAddOptions> op
     @throw ZIP-ERROR error processing the archive; it stays as it is then
     @throw ZIP-PASSWORD-ERROR an entry that is replaced is encrypted, and there is no password, or it is wrong, or the
         content of the entry is damaged; the archive stays as it is then
+    @throw ZIP-LIMIT-ERROR a limit is reached (see @ref ziplimits); the archive stays as it is then
 
     @par Example:
     @code{.py}
@@ -705,9 +770,9 @@ ZipFile::replaceEntries("archive.zip",
     @endcode
 */
 static hash<auto> ZipFile::replaceEntries(string archive_path, *hash<auto> replacements,
-    *list<string> delete_names, *string password) [dom=FILESYSTEM;flags=NAMED_ARGS] {
+    *list<string> delete_names, *string password, *ZipLimits[QoreZipLimits] limits) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     return QoreZipFile::replaceEntries(archive_path->c_str(), replacements, delete_names,
-        password ? password->c_str() : nullptr, xsink);
+        password ? password->c_str() : nullptr, limits ? limits->values : ZipLimitValues(), xsink);
 }
 
 //! Compares two ZIP archives and returns the differences
@@ -719,11 +784,14 @@ static hash<auto> ZipFile::replaceEntries(string archive_path, *hash<auto> repla
 
     @param archive1 path to the first archive (base)
     @param archive2 path to the second archive (target)
+    @param limits the limits for the call; the defaults are used if they are not given. The memory is counted for both
+        archives together, the entries for each one
 
     @return a @ref Qore::Zip::ZipDiffResult hash with lists of added, deleted, modified,
         and unchanged entries
 
     @throw ZIP-ERROR error reading either archive
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
 
     @par Example:
     @code{.py}
@@ -732,8 +800,9 @@ printf("Added: %d, Deleted: %d, Modified: %d, Unchanged: %d\n",
     diff.added_count, diff.deleted_count, diff.modified_count, diff.unchanged_count);
     @endcode
 */
-static hash<ZipDiffResult> ZipFile::diff(string archive1, string archive2) [dom=FILESYSTEM] {
-    return QoreZipFile::diff(archive1->c_str(), archive2->c_str(), xsink);
+static hash<ZipDiffResult> ZipFile::diff(string archive1, string archive2,
+    *ZipLimits[QoreZipLimits] limits) [dom=FILESYSTEM] {
+    return QoreZipFile::diff(archive1->c_str(), archive2->c_str(), limits ? limits->values : ZipLimitValues(), xsink);
 }
 
 //! Re-compresses an archive with a different compression method
@@ -748,6 +817,7 @@ static hash<ZipDiffResult> ZipFile::diff(string archive1, string archive2) [dom=
     @param encryption_method optional encryption method (one of @ref zip_encryption_methods) to use
         when writing the new archive; defaults to \c ZIP_EM_TRAD_PKWARE when a password is supplied,
         matching the behavior of the add methods
+    @param limits the limits for the call; the defaults are used if they are not given
 
     @return a hash with \c success (bool), \c entry_count, \c original_size, and
         \c new_size fields
@@ -755,6 +825,7 @@ static hash<ZipDiffResult> ZipFile::diff(string archive1, string archive2) [dom=
     @throw ZIP-ERROR error processing the archive; it stays as it is then
     @throw ZIP-PASSWORD-ERROR an entry is encrypted, and there is no password, the password is wrong, or the data is
         damaged; the archive stays as it is then
+    @throw ZIP-LIMIT-ERROR a limit is reached (see @ref ziplimits); the archive stays as it is then
 
     @par Example:
     @code{.py}
@@ -766,12 +837,13 @@ ZipFile::recompress("secrets.zip", ZIP_CM_DEFLATE, 6, "secret", ZIP_EM_TRAD_PKWA
     @endcode
 */
 static hash<auto> ZipFile::recompress(string archive_path, int compression_method,
-    *int compression_level, *string password, *int encryption_method) [dom=FILESYSTEM;flags=NAMED_ARGS] {
+    *int compression_level, *string password, *int encryption_method,
+    *ZipLimits[QoreZipLimits] limits) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     return QoreZipFile::recompress(archive_path->c_str(), (int16_t)compression_method,
         get_param_value(args, 2).isNothing() ? MZ_COMPRESS_LEVEL_DEFAULT : (int16_t)compression_level,
         password ? password->c_str() : nullptr,
         get_param_value(args, 4).isNothing() ? -1 : (int)encryption_method,
-        xsink);
+        limits ? limits->values : ZipLimitValues(), xsink);
 }
 
 //! Adds a symbolic link entry to the archive
@@ -812,6 +884,29 @@ nothing ZipFile::setPassword(*string password) [flags=NAMED_ARGS] {
     zf->setPassword(password ? password->c_str() : nullptr);
 }
 
+//! Sets the limits for later calls that read the archive
+/** @param limits the limits
+
+    @throw PERMISSION-DENIED a limit is higher than the one that is set now, and the calling code, also the code that
+    this object was lent to, is restricted from the \c PROCESS_CONTROL functional domain, or a sandbox governs it
+
+    @see @ref ziplimits
+
+    @since %zip 1.3
+*/
+nothing ZipFile::setLimits(ZipLimits[QoreZipLimits] limits) [flags=NAMED_ARGS] {
+    zf->setLimits(limits->values, xsink);
+}
+
+//! Returns the limits for each call that reads the archive
+/** @return the limits
+
+    @since %zip 1.3
+*/
+hash<ZipLimitOptions> ZipFile::getLimits() {
+    return zf->getLimits().get(xsink);
+}
+
 //! Returns the path of the archive file
 /** @return the file path, or an empty string for in-memory archives
 */
@@ -844,6 +939,8 @@ nothing ZipFile::setComment(string comment) [flags=NAMED_ARGS] {
 
     @throw ZIP-ERROR if the archive is not open for reading or the entry is not found
     @throw ZIP-PASSWORD-ERROR the entry is encrypted, and there is no password or it is wrong
+    @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits. \c max_total_size and \c max_ratio are for the whole
+        stream then
 
     @par Example:
     @code{.py}

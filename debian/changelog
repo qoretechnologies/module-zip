@@ -1,3 +1,10 @@
+qore-zip-module (1.3.0~git20261228.1+ds-0qore1~ubuntu26.04) UNRELEASED; urgency=medium
+
+  * New upstream version 1.3.0: limits for what one call can read from an
+    archive.
+
+ -- David Nichols <david@qore.org>  Mon, 28 Dec 2026 14:00:00 +0000
+
 qore-zip-module (1.2.0~git20261227.1+ds-0qore1~ubuntu26.04) UNRELEASED; urgency=medium
 
   * New upstream version 1.2.0: all entries of an archive are checked before

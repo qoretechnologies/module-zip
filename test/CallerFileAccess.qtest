@@ -33,6 +33,7 @@
 %requires FsUtil
 %requires DataProvider
 %requires FileLocationHandler
+%requires reflection
 %requires zip
 %requires ZipDataProvider
 
@@ -129,6 +130,7 @@ string sub lent_request(AbstractDataProvider dp, hash<auto> req) {
             addTestCase("network locations, " + m, sub () { testNetworkLocations(m); });
             addTestCase("location options, " + m, sub () { testLocationOptions(m); });
         }
+        addTestCase("methods of the classes", \testMethods());
         set_return_value(main());
     }
 
@@ -355,6 +357,55 @@ string sub lent_request(AbstractDataProvider dp, hash<auto> req) {
         f.open2(archive, O_CREAT | O_WRONLY | O_TRUNC);
         f.write(archive_data);
         f.close();
+    }
+
+    #! each method that uses a file is refused for a caller without files, and the list below has all of them
+    private testMethods() {
+        ZipFile host();
+        host.add("a", binary("a"));
+        string none = dir + "/none";
+        # the arguments of a call for each variant with the domain FILESYSTEM
+        hash<string, list<auto>> calls = {
+            "ZipFile::constructor, 4": (input, "r", False, new ZipLimits()),
+            "ZipFile::addFile, 3": ("x", input, <ZipAddOptions>{}),
+            "ZipFile::addPath, 3": (input, NOTHING, <ZipAddOptions>{}),
+            "ZipFile::delete, 1": ("a",),
+            "ZipFile::diff, 3": (input, input, new ZipLimits()),
+            "ZipFile::extractAll, 2": (none, <ZipExtractOptions>{}),
+            "ZipFile::extractEntries, 3": (none, ("a",), <ZipExtractOptions>{}),
+            "ZipFile::extractEntry, 2": ("a", none),
+            "ZipFile::recompress, 6": (input, ZIP_CM_STORE),
+            "ZipFile::replaceEntries, 5": (input, {"a": "b"}),
+        };
+        hash<string, bool> found;
+        foreach string cls in (("ZipFile", "ZipLimits", "ZipInputStream", "ZipOutputStream", "ZipEntry")) {
+            foreach AbstractMethod m in (Class::forName("Qore::Zip::" + cls).getMethods()) {
+                foreach AbstractMethodVariant v in (m.getVariants()) {
+                    if (v.getDomain() & DOM_FILESYSTEM) {
+                        found{sprintf("%s::%s, %d", cls, m.getName(), v.numParams())} = True;
+                    }
+                }
+            }
+        }
+        assertEq(sort(keys found), sort(keys calls));
+
+        Program p(PO_NEW_STYLE | PO_NO_FILESYSTEM);
+        p.parse("%modern
+%requires zip
+auto sub call(string cls, string method, *object host, *softlist<auto> args) {
+    if (method == 'constructor') {
+        return create_object_args(cls, args);
+    }
+    return host ? call_object_method_args(host, method, args) : call_static_method_args(cls, method, args);
+}", "restricted");
+        foreach hash<auto> i in (calls.pairIterator()) {
+            (string cls, string method) = i.key.split(",")[0].split("::");
+            bool is_static = inlist(method, ("diff", "recompress", "replaceEntries"));
+            assertThrows("INVALID-FUNCTION-ACCESS", "FILESYSTEM", sub () {
+                p.callFunction("call", cls, method, is_static ? NOTHING : host, i.value);
+            }, NOTHING, i.key);
+            assertFalse(is_file(none) || is_dir(none), i.key);
+        }
     }
 
     #! returns a Program of the given kind

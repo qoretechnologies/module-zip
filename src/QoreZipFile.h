@@ -27,7 +27,7 @@
 #ifndef _QORE_ZIP_QOREZIPFILE_H
 #define _QORE_ZIP_QOREZIPFILE_H
 
-#include "zip-module.h"
+#include "ZipLimits.h"
 
 #include <string>
 #include <atomic>
@@ -37,9 +37,6 @@
 #include <unordered_map>
 #include <vector>
 #include <sstream>
-
-//! Default maximum size for memory allocations (1GB)
-#define ZIP_DEFAULT_MAX_ALLOC_SIZE (1024LL * 1024 * 1024)
 
 //! Default memory stream grow size (128KB)
 #define ZIP_MEM_STREAM_GROW_SIZE (128 * 1024)
@@ -147,13 +144,15 @@ public:
     }
 
     //! Constructor for file-based archive
-    DLLLOCAL QoreZipFile(const char* path, ZipMode mode, ExceptionSink* xsink, bool recover = false);
+    DLLLOCAL QoreZipFile(const char* path, ZipMode mode, const ZipLimitValues& limits, ExceptionSink* xsink,
+                         bool recover = false);
 
     //! Constructor for in-memory archive (from binary data)
-    DLLLOCAL QoreZipFile(const BinaryNode* data, ExceptionSink* xsink, bool recover = false);
+    DLLLOCAL QoreZipFile(const BinaryNode* data, const ZipLimitValues& limits, ExceptionSink* xsink,
+                         bool recover = false);
 
     //! Constructor for new in-memory archive
-    DLLLOCAL QoreZipFile(ExceptionSink* xsink);
+    DLLLOCAL QoreZipFile(const ZipLimitValues& limits, ExceptionSink* xsink);
 
     //! Increment the active stream count
     DLLLOCAL void refStream() { ++active_streams; }
@@ -170,11 +169,19 @@ public:
     //! Check if there are active streams
     DLLLOCAL bool hasActiveStreams() const { return active_streams > 0; }
 
-    //! Get the maximum allocation size
-    DLLLOCAL int64 getMaxAllocSize() const { return max_alloc_size; }
+    //! Returns the limits for each call
+    DLLLOCAL ZipLimitValues getLimits() const {
+        AutoLocker al(limits_lock);
+        return limits;
+    }
 
-    //! Set the maximum allocation size for memory allocations
-    DLLLOCAL void setMaxAllocSize(int64 size) { max_alloc_size = size; }
+    //! Sets the limits for later calls; raises an exception if restricted code raises one
+    DLLLOCAL void setLimits(const ZipLimitValues& values, ExceptionSink* xsink) {
+        AutoLocker al(limits_lock);
+        if (!values.checkRaised(limits, xsink)) {
+            limits = values;
+        }
+    }
 
     //! Destructor
     DLLLOCAL virtual ~QoreZipFile();
@@ -196,6 +203,11 @@ public:
 
     //! Read entry as binary data
     DLLLOCAL BinaryNode* read(const char* name, ExceptionSink* xsink);
+
+    //! Reads all files or those with the given names in one pass
+    /** @return a hash of the contents by name; the first entry of a name counts
+    */
+    DLLLOCAL QoreHashNode* readAll(const QoreListNode* names, ExceptionSink* xsink);
 
     //! Read entry as text
     DLLLOCAL QoreStringNode* readText(const char* name, const char* encoding, ExceptionSink* xsink);
@@ -246,7 +258,7 @@ public:
     */
     DLLLOCAL static QoreHashNode* replaceEntries(const char* archive_path, const QoreHashNode* replacements,
                                                   const QoreListNode* delete_names, const char* pwd,
-                                                  ExceptionSink* xsink);
+                                                  const ZipLimitValues& limits, ExceptionSink* xsink);
 
     //! Gets what diff() must know of an entry by its number
     /** @param entry the number of the entry in the archive
@@ -256,14 +268,17 @@ public:
         @return false if an exception was raised
     */
     DLLLOCAL bool getStoredEntry(size_t entry, std::vector<ZipStoredEntry>& stored, ZipStoredEntry& rv,
-                                 ExceptionSink* xsink);
+                                 ZipCounter& counter, ExceptionSink* xsink);
 
     //! Compares the stored data of two entries, without decryption; returns true if they are the same
+    /** @param name the name of the entries, for messages
+    */
     DLLLOCAL static bool sameStoredData(QoreZipFile& zip1, int64_t position1, QoreZipFile& zip2, int64_t position2,
-                                        ExceptionSink* xsink);
+                                        const char* name, ZipCounter& counter, ExceptionSink* xsink);
 
     //! Compare two archives and return differences
-    DLLLOCAL static QoreHashNode* diff(const char* archive1, const char* archive2, ExceptionSink* xsink);
+    DLLLOCAL static QoreHashNode* diff(const char* archive1, const char* archive2, const ZipLimitValues& limits,
+                                        ExceptionSink* xsink);
 
     //! Re-compress an archive with a different compression method
     /** encryption_method follows the same semantics as in ZipAddOptions: -1 = unset (defaults to PKWARE
@@ -272,7 +287,7 @@ public:
     */
     DLLLOCAL static QoreHashNode* recompress(const char* archive_path, int16_t compression_method,
                                               int16_t compression_level, const char* pwd,
-                                              int encryption_method, ExceptionSink* xsink);
+                                              int encryption_method, const ZipLimitValues& limits, ExceptionSink* xsink);
 
     //! Set password for reading encrypted entries
     DLLLOCAL void setPassword(const char* pwd);
@@ -307,10 +322,26 @@ private:
     ZipEntryReader* reader_user = nullptr;  //!< Who has the entry of the reader open, if it is open
     int callbacks = 0;                   //!< Count of extractions that run a callback, with the lock released
     std::atomic<int> active_streams;     //!< Count of streams that are not finished
-    int64 max_alloc_size;                //!< Maximum size for memory allocations
+    int64 archive_size = 0;              //!< Size of the archive that is read, in bytes
+    ZipLimitValues limits;               //!< Limits for each call
+    //! For the limits only: a callback can set them while the archive is locked
+    mutable QoreThreadLock limits_lock;
     // minizip's zero-copy reader borrows the buffer until it is closed. Holding a
     // reference also makes Qore copy-on-write protect it from caller mutations.
     SimpleRefHolder<BinaryNode> source_data;
+
+    //! Goes to the first entry with the given name
+    /** @return 0 if it was found, 1 if not, -1 for an exception
+    */
+    DLLLOCAL int locate(const char* name, ZipCounter& counter, ExceptionSink* xsink);
+
+    //! Goes to the first entry with the given name, and raises an exception if there is none
+    /** @return the information of the entry, or nullptr for an exception
+    */
+    DLLLOCAL mz_zip_file* locateEx(const char* name, ZipCounter& counter, ExceptionSink* xsink);
+
+    //! Returns the list for entries() (must be called with the lock held)
+    DLLLOCAL QoreListNode* listEntries(ZipCounter& counter, ExceptionSink* xsink);
 
     //! Create ZipEntryInfo hash from minizip file info
     DLLLOCAL QoreHashNode* createEntryInfo(mz_zip_file* file_info, ExceptionSink* xsink);
@@ -337,7 +368,7 @@ private:
         subsequent iteration starts fresh.
     */
     DLLLOCAL bool checkPasswordAvailableUnlocked(const std::string& pwd, const QoreListNode* names,
-                                                  ExceptionSink* xsink);
+                                                  ZipCounter& counter, ExceptionSink* xsink);
 
     //! Translate a minizip-ng error code into a Qore exception, picking a user-friendly err class
     /** Maps MZ_PASSWORD_ERROR / MZ_CRC_ERROR on encrypted archives to ZIP-PASSWORD-ERROR
@@ -383,7 +414,7 @@ private:
     DLLLOCAL bool isSymlinkEntry();
 
     //! Get the symlink target for the current entry (from linkname or entry data)
-    DLLLOCAL std::string getSymlinkTarget(bool has_password, ExceptionSink* xsink);
+    DLLLOCAL std::string getSymlinkTarget(bool has_password, ZipCounter& counter, ExceptionSink* xsink);
 
     //! Add binary data as entry (must be called with write lock held)
     DLLLOCAL void addUnlocked(const char* name, const BinaryNode* data, const QoreHashNode* opts, ExceptionSink* xsink);
@@ -400,17 +431,19 @@ private:
         @param smh the file-system policy of the caller, if any
         @param extracted the paths of the files and links made
         @param skipped the paths of the entries skipped, as there is a file already; can be nullptr
+        @param counter counts what is read
         @param xsink for exceptions
 
         @return 0 for OK, -1 for an exception
     */
     DLLLOCAL int extractIntern(ZipExtractPlan& plan, const QoreListNode* names,
                                const std::unordered_set<std::string>* name_set, QoreSandboxManagerHelper& smh,
-                               QoreListNode* extracted, QoreListNode* skipped, ExceptionSink* xsink);
+                               QoreListNode* extracted, QoreListNode* skipped, ZipCounter& counter,
+                               ExceptionSink* xsink);
 
     //! Reads the list of the entries to extract, and checks each name
     DLLLOCAL int planEntries(ZipExtractPlan& plan, const std::unordered_set<std::string>* name_set,
-                             ExceptionSink* xsink);
+                             ZipCounter& counter, ExceptionSink* xsink);
 
     //! Finds the place of each entry, and checks that they are below the destination and fit together
     DLLLOCAL int planPlaces(ZipExtractPlan& plan, QoreSandboxManagerHelper& smh, ExceptionSink* xsink);
@@ -420,11 +453,14 @@ private:
                                size_t count, std::string& real, ExceptionSink* xsink);
 
     //! Returns the checked content of the current entry of a reader
-    /** @param reader the minizip reader
+    /** The caller counts the memory for it
+
+        @param reader the minizip reader
         @param user see ZipEntryReader
         @param what what is done, for messages
     */
     DLLLOCAL static BinaryNode* readContent(void* reader, bool has_password, ZipEntryReader** user, const char* what,
+                                            ZipCounter& counter,
                                             ExceptionSink* xsink);
 
     //! Checks that the target of a link is below the destination
@@ -436,10 +472,12 @@ private:
     DLLLOCAL static int followLink(const ZipExtractPlan& plan, const ZipExtractItem& item, ExceptionSink* xsink);
 
     //! Makes an entry in its open directory
-    /** @return 1 if it was made, 0 if it was skipped, -1 for an exception
+    /** It is made under another name and gets its own when it is complete; what is there already stays until then
+
+        @return 1 if it was made, 0 if it was skipped, -1 for an exception
     */
     DLLLOCAL int writeItem(const ZipExtractPlan& plan, const ZipExtractItem& item, int dirfd, const char* leaf,
-                           ExceptionSink* xsink);
+                           ZipCounter& counter, ExceptionSink* xsink);
 
     //! Goes to an entry of the plan
     DLLLOCAL int32_t gotoItem(const ZipExtractItem& item);

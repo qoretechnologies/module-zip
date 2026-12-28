@@ -25,26 +25,25 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! Main ZIP data provider class
-public class ZipDataProvider inherits AbstractDataProvider {
+public class ZipDataProvider inherits ZipDataProviderBase {
     public {
         #! Provider info
         const ProviderInfo = <DataProviderInfo>{
             "name": "zip",
             "desc": "ZIP archive data provider",
             "type": "ZipDataProvider",
+            "constructor_options": ZipDataProviderBase::ConstructorOptions,
             "supports_children": True,
             "children_can_support_apis": True,
         };
     }
 
-    private {
-        #! Options passed to constructor
-        *hash<auto> opts;
+    #! Constructor
+    constructor(*hash<auto> opts) : ZipDataProviderBase(opts) {
     }
 
-    #! Constructor
-    constructor(*hash<auto> opts) {
-        self.opts = opts;
+    #! Creates the object with the given limits
+    constructor(ZipLimits limits) : ZipDataProviderBase(limits) {
     }
 
     #! Returns the data provider name
@@ -66,11 +65,11 @@ public class ZipDataProvider inherits AbstractDataProvider {
     private *AbstractDataProvider getChildProviderImpl(string name) {
         switch (name) {
             case "archive":
-                return new ZipArchiveDataProvider(opts);
+                return new ZipArchiveDataProvider(limits);
             case "file":
-                return new ZipFileDataProvider(opts);
+                return new ZipFileDataProvider(limits);
             case "data":
-                return new ZipDataDataProvider(opts);
+                return new ZipDataDataProvider(limits);
         }
         return NOTHING;
     }

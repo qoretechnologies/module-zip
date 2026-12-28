@@ -13,7 +13,7 @@ Prepare a pinned source bundle with qore-packaging, then build it in the target
 distribution with networking disabled::
 
     python3 tools/packaging.py prepare --repo ../module-zip --ref COMMIT \
-      --name qore-zip-module --version 1.2.0 \
+      --name qore-zip-module --version 1.3.0 \
       --spec qore-zip-module.spec --vendor-manifest rpm/vendor-sources.json \
       --cache cache --output work/zip-source
     python3 tools/build-local.py --source work/zip-source \

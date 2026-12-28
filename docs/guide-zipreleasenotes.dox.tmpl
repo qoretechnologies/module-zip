@@ -4,6 +4,20 @@
 
     @tableofcontents
 
+    @section zip_1_3 zip Module Version 1.3
+    - added limits for what one call can read from an archive: the number of entries, the size of an entry in memory,
+      the memory, the size of all that is unpacked, and how much larger than the archive it can be. A call that
+      reaches a limit ends with \c ZIP-LIMIT-ERROR; see @ref ziplimits, @ref Qore::Zip::ZipLimits "ZipLimits",
+      @ref Qore::Zip::ZipFile::setLimits() "ZipFile::setLimits()" and
+      @ref Qore::Zip::ZipFile::getLimits() "ZipFile::getLimits()"
+    - an entry whose content is too large for memory raises \c ZIP-LIMIT-ERROR; before, it raised \c ZIP-ERROR
+    - added @ref Qore::Zip::ZipFile::readAll() "ZipFile::readAll()", which reads several entries in one pass
+    - an extracted file gets its name when it is complete: if an entry cannot be read, an old file of this name stays,
+      and there is no incomplete file. The new file has another name in the same directory until then, which starts
+      with <tt>.qore-zip-</tt>, and it stays there if the process is killed
+    - all calls that read archives end when their thread is cancelled, also while they skip or copy entries
+    - \c qzip has the option <tt>--limit</tt>
+
     @section zip_1_2 zip Module Version 1.2
     - all entries of an archive are checked before the first one is written: @ref Qore::Zip::ZipFile::extractAll()
       and @ref Qore::Zip::ZipFile::extractEntries() write either no entry or start with a checked list of places

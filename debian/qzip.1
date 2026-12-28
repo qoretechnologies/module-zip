@@ -23,6 +23,13 @@ Disable colored output.
 Password for encryption or decryption. Command-line arguments can be visible
 in process listings; use the Qore API when a protected secret input is required.
 .TP
+.BR --limit= name = value
+Set a limit for reading archives, where the value is a number that K, M, G or T
+can follow. Can be given several times. The names are max_entries,
+max_entry_size, max_memory_size, max_total_size and max_ratio. The defaults
+allow 250000 entries and 64G of unpacked data; more than 8G are allowed only if
+they are not more than 200 times as large as the archive.
+.TP
 .BR -e , " --encryption=" method
 For creation or recompression, select pkware, aes-128, aes-192 or aes-256.
 PKWARE is the compatibility default; AES-256 provides stronger encryption.

@@ -25,13 +25,14 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! Archive info data provider
-public class ZipArchiveInfoDataProvider inherits AbstractDataProvider {
+public class ZipArchiveInfoDataProvider inherits ZipDataProviderBase {
     public {
         #! Provider info
         const ProviderInfo = <DataProviderInfo>{
             "name": "info",
             "desc": "Get ZIP archive metadata",
             "type": "ZipArchiveInfoDataProvider",
+            "constructor_options": ZipDataProviderBase::ConstructorOptions,
             "supports_request": True,
         };
 
@@ -42,12 +43,11 @@ public class ZipArchiveInfoDataProvider inherits AbstractDataProvider {
         static ZipArchiveInfoResponseDataType ResponseType();
     }
 
-    private {
-        *hash<auto> opts;
+    constructor(*hash<auto> opts) : ZipDataProviderBase(opts) {
     }
 
-    constructor(*hash<auto> opts) {
-        self.opts = opts;
+    #! Creates the object with the given limits
+    constructor(ZipLimits limits) : ZipDataProviderBase(limits) {
     }
 
     string getName() {
@@ -81,9 +81,9 @@ public class ZipArchiveInfoDataProvider inherits AbstractDataProvider {
 
         ZipFile zip;
         if (request.input_path) {
-            zip = new ZipFile(request.input_path, "r", request.recover);
+            zip = new ZipFile(request.input_path, "r", request.recover, limits);
         } else if (archive_data) {
-            zip = new ZipFile(archive_data, request.recover);
+            zip = new ZipFile(archive_data, request.recover, limits);
         } else {
             throw "ZIP-ERROR", "one of 'input_path', 'data', or 'location' must be provided";
         }

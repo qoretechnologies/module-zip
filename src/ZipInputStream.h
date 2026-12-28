@@ -43,9 +43,11 @@ public:
 
         @param parent the archive
         @param entry_name the name of the entry being read
+        @param counter counts what the stream reads
         @param xsink exception sink
     */
-    DLLLOCAL ZipInputStream(QoreZipFile* parent, const std::string& entry_name, ExceptionSink* xsink);
+    DLLLOCAL ZipInputStream(QoreZipFile* parent, const std::string& entry_name, const ZipCounter& counter,
+                            ExceptionSink* xsink);
 
     //! Destructor
     DLLLOCAL virtual ~ZipInputStream();
@@ -73,6 +75,7 @@ private:
     QoreZipFile* parent;    //!< parent archive; the stream holds a reference
     ZipEntryReader entry;   //!< the entry being read
     std::string entry_name; //!< name of the entry being read
+    ZipCounter counter;     //!< the limits, and what was read so far
     bool encrypted = false; //!< true if the entry is encrypted
     bool entry_open;        //!< true if the entry can be read
     bool lost = false;      //!< true if the stream ended because another call used the archive's reader

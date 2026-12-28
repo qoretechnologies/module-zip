@@ -25,6 +25,7 @@
 */
 
 #include "zip-module.h"
+#include "QC_ZipLimits.h"
 #include "QC_ZipFile.h"
 #include "QC_ZipInputStream.h"
 #include "QC_ZipOutputStream.h"
@@ -56,6 +57,7 @@ extern "C" DLLEXPORT void zip_qore_module_desc(QoreModuleInfo& mod_info) {
 }
 
 // Global hashdecl pointers
+const TypedHashDecl* hashdeclZipLimitOptions = nullptr;
 const TypedHashDecl* hashdeclZipEntryInfo = nullptr;
 const TypedHashDecl* hashdeclZipAddOptions = nullptr;
 const TypedHashDecl* hashdeclZipVerifyResult = nullptr;
@@ -65,6 +67,7 @@ const TypedHashDecl* hashdeclZipExtractResult = nullptr;
 
 static void zip_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) {
     // Initialize hashdecls (defined in QPP files for documentation)
+    hashdeclZipLimitOptions = init_hashdecl_ZipLimitOptions(ZipNs);
     hashdeclZipEntryInfo = init_hashdecl_ZipEntryInfo(ZipNs);
     hashdeclZipAddOptions = init_hashdecl_ZipAddOptions(ZipNs);
     hashdeclZipVerifyResult = init_hashdecl_ZipVerifyResult(ZipNs);
@@ -72,8 +75,9 @@ static void zip_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) {
     hashdeclZipExtractOptions = init_hashdecl_ZipExtractOptions(ZipNs);
     hashdeclZipExtractResult = init_hashdecl_ZipExtractResult(ZipNs);
 
-    // Initialize classes - stream classes must be initialized before ZipFile
-    // because ZipFile references them as return types
+    // Initialize classes - stream and limit classes must be initialized before ZipFile
+    // because its methods have them in their types
+    ZipNs.addSystemClass(initZipLimitsClass(ZipNs));
     ZipNs.addSystemClass(initZipInputStreamClass(ZipNs));
     ZipNs.addSystemClass(initZipOutputStreamClass(ZipNs));
     ZipNs.addSystemClass(initZipFileClass(ZipNs));

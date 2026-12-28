@@ -25,13 +25,14 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! Decompress data data provider
-public class ZipDecompressDataDataProvider inherits AbstractDataProvider {
+public class ZipDecompressDataDataProvider inherits ZipDataProviderBase {
     public {
         #! Provider info
         const ProviderInfo = <DataProviderInfo>{
             "name": "decompress",
             "desc": "Decompress a ZIP archive from binary data",
             "type": "ZipDecompressDataDataProvider",
+            "constructor_options": ZipDataProviderBase::ConstructorOptions,
             "supports_request": True,
         };
 
@@ -42,12 +43,11 @@ public class ZipDecompressDataDataProvider inherits AbstractDataProvider {
         static ZipDecompressDataResponseDataType ResponseType();
     }
 
-    private {
-        *hash<auto> opts;
+    constructor(*hash<auto> opts) : ZipDataProviderBase(opts) {
     }
 
-    constructor(*hash<auto> opts) {
-        self.opts = opts;
+    #! Creates the object with the given limits
+    constructor(ZipLimits limits) : ZipDataProviderBase(limits) {
     }
 
     string getName() {
@@ -80,9 +80,9 @@ public class ZipDecompressDataDataProvider inherits AbstractDataProvider {
 
         ZipFile zip;
         if (request.archive_path) {
-            zip = new ZipFile(request.archive_path, "r", request.recover);
+            zip = new ZipFile(request.archive_path, "r", request.recover, limits);
         } else if (archive_data) {
-            zip = new ZipFile(archive_data, request.recover);
+            zip = new ZipFile(archive_data, request.recover, limits);
         } else {
             throw "ZIP-ERROR", "one of 'data', 'archive_path', or 'archive_location' must be provided";
         }
@@ -96,21 +96,10 @@ public class ZipDecompressDataDataProvider inherits AbstractDataProvider {
             cast<*list<string>>(request.exclude_patterns),
             request.include_regex, request.exclude_regex);
 
-        hash<string, binary> entries();
-        foreach hash<ZipEntryInfo> entry in (entry_list) {
-            if (entry.is_directory) {
-                continue;
-            }
-
-            # If specific entry names are requested, only extract those
-            if (request.entry_names && request.entry_names.size() > 0) {
-                if (!inlist(entry.name, request.entry_names)) {
-                    continue;
-                }
-            }
-
-            entries{entry.name} = zip.read(entry.name);
-        }
+        # the archive is read once for all entries; if specific entry names are requested, only those are read
+        hash<string, bool> requested += map {$1: True}, request.entry_names;
+        list<string> names = map $1.name, entry_list, !$1.is_directory && (!requested || requested{$1.name});
+        hash<string, binary> entries = zip.readAll(names);
 
         zip.close();
 

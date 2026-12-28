@@ -25,13 +25,14 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! Replace or delete entries data provider
-public class ZipReplaceEntriesDataProvider inherits AbstractDataProvider {
+public class ZipReplaceEntriesDataProvider inherits ZipDataProviderBase {
     public {
         #! Provider info
         const ProviderInfo = <DataProviderInfo>{
             "name": "replace",
             "desc": "Replace or delete entries in a ZIP archive",
             "type": "ZipReplaceEntriesDataProvider",
+            "constructor_options": ZipDataProviderBase::ConstructorOptions,
             "supports_request": True,
         };
 
@@ -42,12 +43,11 @@ public class ZipReplaceEntriesDataProvider inherits AbstractDataProvider {
         static ZipReplaceEntriesResponseDataType ResponseType();
     }
 
-    private {
-        *hash<auto> opts;
+    constructor(*hash<auto> opts) : ZipDataProviderBase(opts) {
     }
 
-    constructor(*hash<auto> opts) {
-        self.opts = opts;
+    #! Creates the object with the given limits
+    constructor(ZipLimits limits) : ZipDataProviderBase(limits) {
     }
 
     string getName() {
@@ -75,7 +75,7 @@ public class ZipReplaceEntriesDataProvider inherits AbstractDataProvider {
             request.archive_path));
 
         return ZipFile::replaceEntries(request.archive_path, request.replacements,
-            cast<*list<string>>(request.delete_names), request.password);
+            cast<*list<string>>(request.delete_names), request.password, limits);
     }
 }
 }
