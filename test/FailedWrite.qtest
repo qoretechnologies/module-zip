@@ -480,24 +480,30 @@ public class ZipFailedWriteTest inherits QUnit::Test {
         assertEq("FILESYSTEM-ACCESS-DENIED", add(outside + "/none"));
 
         # a link that changes meanwhile: the content is never that of the other file
-        Counter done(1);
-        bool stop = False;
-        background sub () {
-            on_exit done.dec();
-            while (!stop) {
-                foreach string target in ("f", outside + "/f") {
-                    symlink(target, dir + "/next");
-                    rename(dir + "/next", dir + "/link");
-                }
-            }
-        }();
+        # the link exists before the thread starts, as the thread replaces it at once
         symlink("f", dir + "/link");
         hash<string, int> seen;
-        for (int i = 0; i < 3000; ++i) {
-            ++seen{add(dir + "/link")};
+        {
+            Counter done(1);
+            bool stop = False;
+            background sub () {
+                on_exit done.dec();
+                while (!stop) {
+                    foreach string target in ("f", outside + "/f") {
+                        symlink(target, dir + "/next");
+                        rename(dir + "/next", dir + "/link");
+                    }
+                }
+            }();
+            # also with an exception, as the thread would run forever
+            on_exit {
+                stop = True;
+                done.waitForZero();
+            }
+            for (int i = 0; i < 3000; ++i) {
+                ++seen{add(dir + "/link")};
+            }
         }
-        stop = True;
-        done.waitForZero();
         assertFalse(seen.hasKey("outside"), sprintf("%y", seen));
         assertTrue(exists seen.file, sprintf("%y", seen));
     }
@@ -518,6 +524,7 @@ public class ZipFailedWriteTest inherits QUnit::Test {
                 f.write(text);
             }
         }();
+        on_exit stop = True;
         ZipFile zip();
         for (int i = 0; i < 30; ++i) {
             zip.addFile("file" + i, path);
@@ -554,6 +561,7 @@ public class ZipFailedWriteTest inherits QUnit::Test {
                 f.write(strmul("x", 100));
             }
         }();
+        on_exit stop = True;
         hash<string, int> seen;
         for (int i = 0; i < 300; ++i) {
             int limit = hstat(path).size + 2000 + 200 * (i % 100);
@@ -601,6 +609,7 @@ public class ZipFailedWriteTest inherits QUnit::Test {
                     rename(tmp.path + "/moved", dir + "/a");
                 }
             }();
+            on_exit stop = True;
             hash<string, int> seen;
             for (int i = 0; i < 3000; ++i) {
                 ZipFile zip();
@@ -647,6 +656,7 @@ public class ZipFailedWriteTest inherits QUnit::Test {
                 rename(outside + "/d", dir + "/d");
             }
         }();
+        on_exit stop = True;
         int ok = 0;
         for (int i = 0; i < 3000; ++i) {
             ZipFile zip();

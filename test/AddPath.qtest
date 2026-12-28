@@ -343,6 +343,7 @@ public class ZipAddPathTest inherits QUnit::Test {
                 }
             }
         }();
+        on_exit stop = True;
         hash<string, int> seen;
         foreach string path in ("/link/d/f", "/link/d", "/link/d/*", "/link/*") {
             int wrong = 0;
