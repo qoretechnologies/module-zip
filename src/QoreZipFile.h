@@ -29,7 +29,6 @@
 
 #include "ZipLimits.h"
 
-#include <cstdio>
 #include <string>
 #include <sys/stat.h>
 #include <atomic>
@@ -152,10 +151,12 @@ private:
 };
 
 //! The stream of minizip that the writer of an archive file writes to: minizip's stream for a file cannot be cut
+/** It has a buffer of its own, not that of a FILE: what a full disk did not take stays in the buffer of a FILE, which
+    then can neither be written nor dropped.
+*/
 struct ZipFileWriter {
     //! minizip gets the object as a pointer to this member, so it is the first one
     mz_stream stream;
-    FILE* file = nullptr;
     //! what the file is
     dev_t dev = 0;
     ino_t ino = 0;
@@ -168,20 +169,41 @@ struct ZipFileWriter {
     ZipFileWriter& operator=(const ZipFileWriter&) = delete;
 
     DLLLOCAL ~ZipFileWriter() {
-        if (file) {
-            fclose(file);
-        }
+        close(this);
     }
 
     //! Ends the file at a position, and goes there; returns 0 for OK
+    /** What the buffer has after the position is dropped, and what it has before is written to the shorter file
+    */
     DLLLOCAL int cut(int64 size);
 
+    DLLLOCAL int64 tell() const {
+        return pos;
+    }
+
 private:
+    int fd = -1;
+    //! the position, and the size of the file with the content of the buffer
+    int64 pos = 0;
+    int64 end = 0;
+    //! what is not written yet, and its place in the file
+    std::vector<char> buffer;
+    int64 start = 0;
+
     DLLLOCAL static ZipFileWriter& get(void* ptr) {
         return *static_cast<ZipFileWriter*>(ptr);
     }
 
+    //! Writes the content of the buffer; it stays there if that fails, so that it can be written again after cut()
+    DLLLOCAL int flush();
+
+    //! Writes data to a position of the file; returns 0 for OK
+    DLLLOCAL int writeAt(const char* data, size_t size, int64 offset);
+
     DLLLOCAL static int32_t open(void* ptr, const char* path, int32_t mode);
+    DLLLOCAL static int32_t read(void* ptr, void* buf, int32_t size);
+    DLLLOCAL static int32_t write(void* ptr, const void* buf, int32_t size);
+    DLLLOCAL static int32_t seek(void* ptr, int64_t offset, int32_t origin);
     DLLLOCAL static int32_t close(void* ptr);
 };
 

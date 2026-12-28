@@ -233,22 +233,17 @@ int64 ZipMemoryWriter::getSize() const {
     return size;
 }
 
+//! The size of the buffer of an archive file
+constexpr size_t ZipFileBufferSize = 64 * 1024;
+
 ZipFileWriter::ZipFileWriter() {
     static mz_stream_vtbl vtbl = {
         open,
-        [](void* s) -> int32_t { return get(s).file ? MZ_OK : MZ_OPEN_ERROR; },
-        [](void* s, void* buf, int32_t size) -> int32_t {
-            size_t rc = fread(buf, 1, size, get(s).file);
-            return rc < (size_t)size && ferror(get(s).file) ? MZ_READ_ERROR : (int32_t)rc;
-        },
-        [](void* s, const void* buf, int32_t size) -> int32_t {
-            return !get(s).failed && fwrite(buf, 1, size, get(s).file) == (size_t)size ? size : MZ_WRITE_ERROR;
-        },
-        [](void* s) -> int64_t { return ftello(get(s).file); },
-        [](void* s, int64_t offset, int32_t origin) -> int32_t {
-            return fseeko(get(s).file, offset, origin == MZ_SEEK_SET ? SEEK_SET : origin == MZ_SEEK_CUR ? SEEK_CUR
-                : SEEK_END) ? MZ_SEEK_ERROR : MZ_OK;
-        },
+        [](void* s) -> int32_t { return get(s).fd >= 0 ? MZ_OK : MZ_OPEN_ERROR; },
+        read,
+        write,
+        [](void* s) -> int64_t { return get(s).pos; },
+        seek,
         close,
         [](void*) -> int32_t { return errno; },
         nullptr,
@@ -268,32 +263,128 @@ int32_t ZipFileWriter::open(void* ptr, const char* path, int32_t mode) {
     if (fd.get() < 0 || fstat(fd.get(), &st)) {
         return MZ_OPEN_ERROR;
     }
-    self.file = fdopen(fd.get(), "r+");
-    if (!self.file) {
-        return MZ_OPEN_ERROR;
-    }
-    fd.release();
+    self.buffer.reserve(ZipFileBufferSize);
+    self.fd = fd.release();
     self.dev = st.st_dev;
     self.ino = st.st_ino;
-    return append && fseeko(self.file, 0, SEEK_END) ? MZ_SEEK_ERROR : MZ_OK;
+    self.end = append ? st.st_size : 0;
+    self.pos = self.end;
+    return MZ_OK;
+}
+
+int ZipFileWriter::writeAt(const char* data, size_t size, int64 offset) {
+    while (size) {
+        ssize_t rc = pwrite(fd, data, size, offset);
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
+        if (rc <= 0) {
+            return -1;
+        }
+        data += rc;
+        size -= rc;
+        offset += rc;
+    }
+    return 0;
+}
+
+int ZipFileWriter::flush() {
+    if (!buffer.empty() && writeAt(buffer.data(), buffer.size(), start)) {
+        return -1;
+    }
+    buffer.clear();
+    return 0;
+}
+
+int32_t ZipFileWriter::read(void* ptr, void* buf, int32_t size) {
+    ZipFileWriter& self = get(ptr);
+    if (self.flush()) {
+        return MZ_READ_ERROR;
+    }
+    int32_t done = 0;
+    while (done < size) {
+        ssize_t rc = pread(self.fd, static_cast<char*>(buf) + done, size - done, self.pos);
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
+        if (rc < 0) {
+            return MZ_READ_ERROR;
+        }
+        if (!rc) {
+            break;
+        }
+        done += rc;
+        self.pos += rc;
+    }
+    return done;
+}
+
+int32_t ZipFileWriter::write(void* ptr, const void* buf, int32_t size) {
+    ZipFileWriter& self = get(ptr);
+    if (self.failed) {
+        return MZ_WRITE_ERROR;
+    }
+    const char* data = static_cast<const char*>(buf);
+    // the buffer has one piece of the file
+    if ((self.start + (int64)self.buffer.size() != self.pos || self.buffer.size() + size > ZipFileBufferSize)
+        && self.flush()) {
+        return MZ_WRITE_ERROR;
+    }
+    if ((size_t)size > ZipFileBufferSize) {
+        if (self.writeAt(data, size, self.pos)) {
+            return MZ_WRITE_ERROR;
+        }
+    } else {
+        if (self.buffer.empty()) {
+            self.start = self.pos;
+        }
+        self.buffer.insert(self.buffer.end(), data, data + size);
+    }
+    self.pos += size;
+    self.end = std::max(self.end, self.pos);
+    return size;
+}
+
+int32_t ZipFileWriter::seek(void* ptr, int64_t offset, int32_t origin) {
+    ZipFileWriter& self = get(ptr);
+    offset += origin == MZ_SEEK_SET ? 0 : origin == MZ_SEEK_CUR ? self.pos : self.end;
+    if (offset < 0) {
+        return MZ_SEEK_ERROR;
+    }
+    self.pos = offset;
+    return MZ_OK;
 }
 
 int32_t ZipFileWriter::close(void* ptr) {
     ZipFileWriter& self = get(ptr);
-    FILE* f = self.file;
-    self.file = nullptr;
-    return f && fclose(f) ? MZ_CLOSE_ERROR : MZ_OK;
+    if (self.fd < 0) {
+        return MZ_OK;
+    }
+    int rc = self.flush();
+    self.buffer = std::vector<char>();
+    if (::close(self.fd)) {
+        rc = -1;
+    }
+    self.fd = -1;
+    return rc ? MZ_CLOSE_ERROR : MZ_OK;
 }
 
 int ZipFileWriter::cut(int64 size) {
-    if (!file || fflush(file) || fseeko(file, size, SEEK_SET)) {
+    if (fd < 0) {
         return -1;
+    }
+    if (start + (int64)buffer.size() > size) {
+        buffer.resize(std::max<int64>(size - start, 0));
     }
     int rc;
     do {
-        rc = ftruncate(fileno(file), size);
+        rc = ftruncate(fd, size);
     } while (rc && errno == EINTR);
-    return rc;
+    if (rc) {
+        return rc;
+    }
+    pos = end = size;
+    return flush();
 }
 
 QoreZipFile::WriteGuard::WriteGuard(QoreZipFile& zip) : zip(zip) {
@@ -546,7 +637,7 @@ int32_t QoreZipFile::closeWriter() {
     int32_t err = zip_close_writer(writer);
     if (split_stream) {
         // the archive can have been longer before
-        if (err == MZ_OK && file_writer.cut(ftello(file_writer.file))) {
+        if (err == MZ_OK && file_writer.cut(file_writer.tell())) {
             err = MZ_WRITE_ERROR;
         }
         int32_t close_err = mz_stream_split_close(split_stream);

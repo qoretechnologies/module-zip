@@ -25,6 +25,9 @@
 #! Contains all public definitions in the ZipDataProvider module
 public namespace ZipDataProvider {
 #! Add files data provider
+/** The files are added one after the other. If one of them cannot be added, the action raises an exception; the archive
+    then has the files before that one, and nothing of that one
+*/
 public class ZipAddFilesDataProvider inherits ZipDataProviderBase {
     public {
         #! Provider info

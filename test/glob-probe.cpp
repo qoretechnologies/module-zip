@@ -34,7 +34,9 @@ int main() {
     std::vector<std::string> patterns = {"", "[", "[]", "[!]", "[a", "[a-", "[a-]", "[-a]", "[]-a]", "[[.a.]]", "[[=a=]b]",
         "[[.a.]-c]", "[[:alpha:][:digit:]]", "[[:none:]]", "[[:none:]a]", "[a[:none:]]", "[[:alpha]", "[[:alpha:]", "[[:]",
         "[[:a]", "[c-a]", "[\\]]", "[\\a-\\c]", "[a\\", "[!!]", "[!\\]a]", "*[*", "*\\", "**", "a**b", "*a*b", "*a*b*a",
-        "[a-c-e]", "[/]", "[!/]", "[--a]", "[[a]", "[[:upper:]]", "[[-a]", "[[]", "[a-[.c.]]"};
+        "[a-c-e]", "[/]", "[!/]", "[--a]", "[[a]", "[[:upper:]]", "[[-a]", "[[]", "[a-[.c.]]",
+        "[a-cb-da]", "[cab]", "[b-ac]", "[b-a]", "[!b-a]", "[!ca-b]", "[ba-ca-a]", "[a-ab-bA-B]",
+        "[a-eb]", "[[:alpha:]1[:alpha:]]"};
     std::vector<std::string> names = {"", "aab", "abcabc", "abab", "A", "ABC", "a/b", ".a", "\xff", "a\xff", "\xc3",
         "[:alpha", "[:alpha]", "[a", "[a]", "a]", "c]", "[]", "aaaaab", "\xe4\xbd\xa0", "\xf0\x9f\x98\x80", "e", "-]"};
     auto combine = [](const std::vector<std::string>& from, std::vector<std::string>& to, int max) {

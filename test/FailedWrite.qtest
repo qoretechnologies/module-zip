@@ -54,6 +54,7 @@ public class ZipFailedWriteTest inherits QUnit::Test {
         addTestCase("an archive that is not complete", \incompleteTest());
         addTestCase("a password", \passwordTest());
         addTestCase("the end of an archive that is not complete", \incompleteEndTest());
+        addTestCase("a full disk", \fullTest());
         addTestCase("a cancelled call", \cancelTest());
         addTestCase("a cancelled call with data", \cancelDataTest());
         addTestCase("the end of the file", \endTest());
@@ -194,26 +195,82 @@ public class ZipFailedWriteTest inherits QUnit::Test {
     }
 
     incompleteEndTest() {
-        if (!hasShortFile()
-            || system("python3 -c 'import fcntl, os; fcntl.F_SEAL_SHRINK, os.memfd_create' 2>/dev/null")) {
+        if (system("python3 -c 'import fcntl, os; fcntl.F_SEAL_SHRINK, os.memfd_create' 2>/dev/null")) {
             testSkip("this needs Python and memfd_create()");
         }
-        # a file that can only get longer: what was written cannot be taken back, and the archive gets no end
+        # a file that can only get longer, up to a limit: what was written cannot be taken back, and the archive gets no
+        # end
         string dir = newDir();
+        writeData(dir + "/large", get_random_bytes(2 * 1024 * 1024));
         writeData(dir + "/w.q", sprintf("%%modern\n%%requires zip\n%%exec-class T\nclass T {\n    constructor() {\n"
             "        ZipFile zip(ARGV[0], \"w\");\n        zip.add(\"one\", binary(\"1\"));\n"
             "        try {\n            zip.addFile(\"bad\", %y);\n        } catch (hash<ExceptionInfo> ex) {\n"
             "            print(ex.desc);\n        }\n"
             "        try {\n            zip.close();\n        } catch (hash<ExceptionInfo> ex) {\n"
-            "            print(ex.desc);\n        }\n    }\n}\n", ShortFile));
-        writeData(dir + "/w.py", "import fcntl, os, subprocess, sys\n"
+            "            print(ex.desc);\n        }\n    }\n}\n", dir + "/large"));
+        writeData(dir + "/w.py", "import fcntl, os, resource, signal, subprocess, sys\n"
+            "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+            "resource.setrlimit(resource.RLIMIT_FSIZE, (800 * 1024, 800 * 1024))\n"
             "fd = os.memfd_create('a', os.MFD_ALLOW_SEALING)\n"
             "fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK)\n"
-            "out = subprocess.run(['qore', sys.argv[1], '/proc/self/fd/%d' % fd], pass_fds=[fd], capture_output=True)\n"
+            "out = subprocess.run(['qore', sys.argv[1], '/proc/self/fd/%d' % fd], pass_fds=[fd], capture_output=True,\n"
+            "                     restore_signals=False)\n"
             "data = os.pread(fd, 1 << 20, 0)\n"
             "print(out.stdout.decode(), out.stderr.decode(), data[:4] == b'PK\\3\\4', b'PK\\5\\6' in data)\n");
         string out = backquote(sprintf("python3 %s/w.py %s/w.q", dir, dir));
-        assertRegex("got shorter.*not complete.* True False", out);
+        assertRegex("large.*not complete.* True False", out);
+    }
+
+    fullTest() {
+        string dir = newDir();
+        writeData(dir + "/large", get_random_bytes(2 * 1024 * 1024));
+        # the first of these files are written together with what was added before them
+        mkdir(dir + "/many");
+        map writeData(dir + "/many/" + $1, get_random_bytes(2048)), xrange(0, 1000);
+        # the archive with a call that failed, and the same without this call
+        writeData(dir + "/w.q", "%modern\n%requires zip\n%exec-class T\nclass T {\n    constructor() {\n"
+            "        list<binary> data = ();\n"
+            "        hash<ZipAddOptions> opts = <ZipAddOptions>{\"modified\": 2026-01-01};\n"
+            "        foreach bool fail in ((False, True)) {\n"
+            "            {\n                ZipFile zip(ARGV[1], \"w\");\n"
+            "                zip.add(\"old\", ReadOnlyFile::readBinaryFile(ARGV[0] + \"/old\"), opts);\n"
+            "                if (ARGV[2] == \"a\") {\n                    zip.close();\n"
+            "                    zip = new ZipFile(ARGV[1], \"a\");\n                }\n"
+            "                zip.add(\"first\", binary(\"1\"), opts);\n"
+            "                for (int i = 0; fail && i < 2; ++i) {\n                    try {\n"
+            "                        if (i) {\n"
+            "                            zip.addFile(\"large\", ARGV[0] + \"/large\");\n"
+            "                        } else {\n"
+            "                            zip.addPath(ARGV[0] + \"/many\");\n                        }\n"
+            "                        print(\"no exception \");\n"
+            "                    } catch (hash<ExceptionInfo> ex) {\n                        print(ex.err + \" \");\n"
+            "                    }\n                }\n"
+            "                zip.add(\"last\", binary(\"2\"), opts);\n                zip.close();\n            }\n"
+            "            data += ReadOnlyFile::readBinaryFile(ARGV[1]);\n"
+            "            ZipFile zip(ARGV[1]);\n"
+            "            printf(\"%d %d \", zip.count(), (select zip.verify(), $1.valid).size());\n        }\n"
+            "        printf(\"%y\\n\", data[0] == data[1]);\n    }\n}\n");
+        hash<string, string> ways = {
+            "limit": sprintf("trap '' XFSZ; ulimit -f 1600; qore %s/w.q %s %s/x.zip $mode", dir, dir, dir),
+        };
+        # a file system of its own needs no rights where users can have their own namespaces
+        string full = dir + "/full";
+        mkdir(full);
+        if (!system(sprintf("unshare -rm mount -t tmpfs -o size=800k none %s 2>/dev/null", full))) {
+            ways.disk = sprintf(
+                "unshare -rm sh -c 'mount -t tmpfs -o size=800k none %s && qore %s/w.q %s %s/x.zip '$mode",
+                full, dir, dir, full);
+        }
+        # with the larger size, the disk is full while the entry that was added before the call is written
+        foreach int size in (300, 780) {
+            writeData(dir + "/old", get_random_bytes(size * 1024));
+            foreach hash<auto> i in (ways.pairIterator()) {
+                foreach string mode in ("w", "a") {
+                    string out = backquote(sprintf("mode=%s; (%s) 2>&1", mode, i.value));
+                    assertEq("3 3 ZIP-ERROR ZIP-ERROR 3 3 True\n", out, sprintf("%s %s %d", i.key, mode, size));
+                }
+            }
+        }
     }
 
     cancelTest() {

@@ -60,6 +60,7 @@ public class ZipAddPathTest inherits QUnit::Test {
         addTestCase("long paths", \longTest());
         addTestCase("deep directories", \deepTest());
         addTestCase("limits", \limitsTest());
+        addTestCase("a long set in a pattern", \longSetTest());
         addTestCase("cancelled calls", \cancelTest());
 
         set_return_value(main());
@@ -403,6 +404,19 @@ public class ZipAddPathTest inherits QUnit::Test {
         ZipFile zip();
         assertThrows("ZIP-ERROR", "too long", sub () { zip.addPath(dir); });
         assertEq(0, (new ZipFile(zip.toData())).count());
+    }
+
+    longSetTest() {
+        # looking for a character in a set is quick, however long the set is
+        string dir = newDir();
+        map writeData(dir + "/" + strmul("a", 240) + $1, "x"), xrange(10, 60);
+        string set = strmul("bd", 1500000);
+        ZipFile zip();
+        date start = now_us();
+        zip.addPath(dir + "/*[" + set + "]c");
+        zip.addPath(dir + "/*[" + set + "a]1?");
+        assertLt(20s, now_us() - start);
+        assertEq(10, (new ZipFile(zip.toData())).count());
     }
 
     cancelledTest() {

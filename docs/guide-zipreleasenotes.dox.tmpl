@@ -23,8 +23,8 @@
     - @ref Qore::Zip::ZipFile::addFile() has the limit \c max_total_size, ends when its thread is cancelled, and only adds
       regular files; for a symbolic link, the policy of a sandboxed program is asked for the file that it leads to
     - an entry has exactly the size that the file has when it is opened, also if the file grows meanwhile
-    - an archive is as it was before a call for writing that failed. Before, an entry with a part of the content could
-      stay in it
+    - an archive is as it was before a call for writing that failed, also if the disk is full. Before, an entry with a
+      part of the content could stay in it
     - a password is only used for the call that has it: directories and symbolic links that are added after an encrypted
       entry are not encrypted
     - the limits of a provider of the \c ZipDataProvider module hold for its actions that write archives, too

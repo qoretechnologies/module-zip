@@ -41,7 +41,8 @@
     their own.
 
     The number of steps is never higher than the length of the pattern multiplied by that of the name, as only the last
-    "*" is tried again: what comes before it was found at the first possible place, so no other place is better.
+    "*" is tried again: what comes before it was found at the first possible place, so no other place is better. A step
+    looks for a character in the sorted ranges of a set, so that it is short also for a very long set.
 */
 class GlobPattern {
 public:
@@ -117,7 +118,9 @@ private:
         bool negated = false;
         //! an unknown class ends the set: what does not match before it does not match at all
         bool ended = false;
+        //! in the order of their characters and without overlaps after sort()
         std::vector<std::pair<uint32_t, uint32_t>> ranges;
+        //! each class once
         std::vector<wctype_t> classes;
 
         void addRange(uint32_t from, uint32_t to) {
@@ -126,13 +129,34 @@ private:
             }
         }
 
+        void sort() {
+            // a range whose end is before its start has no characters
+            ranges.erase(std::remove_if(ranges.begin(), ranges.end(), [](const std::pair<uint32_t, uint32_t>& r) {
+                return r.first > r.second;
+            }), ranges.end());
+            std::sort(ranges.begin(), ranges.end());
+            size_t n = 0;
+            for (const auto& r : ranges) {
+                if (n && r.first <= ranges[n - 1].second) {
+                    ranges[n - 1].second = std::max(ranges[n - 1].second, r.second);
+                } else {
+                    ranges[n++] = r;
+                }
+            }
+            ranges.resize(n);
+        }
+
         bool matches(uint32_t c) const {
             if (type == One) {
                 return true;
             }
-            bool found = std::any_of(ranges.begin(), ranges.end(), [c](const std::pair<uint32_t, uint32_t>& r) {
-                return c >= r.first && c <= r.second;
-            }) || std::any_of(classes.begin(), classes.end(), [c](wctype_t w) {
+            // the last range that starts at the character or before it
+            auto i = std::upper_bound(ranges.begin(), ranges.end(), c,
+                    [](uint32_t v, const std::pair<uint32_t, uint32_t>& r) {
+                return v < r.first;
+            });
+            bool found = (i != ranges.begin() && c <= (i - 1)->second)
+                || std::any_of(classes.begin(), classes.end(), [c](wctype_t w) {
                 return c < Byte && iswctype(static_cast<wint_t>(c), w);
             });
             return found ? !negated : negated && !ended;
@@ -183,6 +207,7 @@ private:
         }
         for (bool first = true; j < p.size(); first = false) {
             if (p[j] == ']' && !first) {
+                set.sort();
                 t = std::move(set);
                 i = j;
                 return true;
@@ -197,7 +222,8 @@ private:
                     wctype_t w = wctype(name.c_str());
                     if (!w) {
                         set.ended = true;
-                    } else if (!set.ended) {
+                    } else if (!set.ended
+                        && std::find(set.classes.begin(), set.classes.end(), w) == set.classes.end()) {
                         set.classes.push_back(w);
                     }
                     j = k + 2;
