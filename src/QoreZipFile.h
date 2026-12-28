@@ -181,6 +181,9 @@ struct ZipFileWriter {
         return pos;
     }
 
+    //! Writes the content of the buffer; it stays there if that fails, so that it can be written again after cut()
+    DLLLOCAL int flush();
+
 private:
     int fd = -1;
     //! the position, and the size of the file with the content of the buffer
@@ -193,9 +196,6 @@ private:
     DLLLOCAL static ZipFileWriter& get(void* ptr) {
         return *static_cast<ZipFileWriter*>(ptr);
     }
-
-    //! Writes the content of the buffer; it stays there if that fails, so that it can be written again after cut()
-    DLLLOCAL int flush();
 
     //! Writes data to a position of the file; returns 0 for OK
     DLLLOCAL int writeAt(const char* data, size_t size, int64 offset);
@@ -447,10 +447,10 @@ private:
             applyEncryption(zip.writer, std::string(), ZIP_EM_NONE, nullptr);
         }
 
-        //! The call was successful
-        DLLLOCAL void keep() {
-            done = true;
-        }
+        //! The call was successful: writes what is still in the buffer to the archive file, or raises an exception
+        /** So the call that finds no room on the disk is the one that is taken back, and not a later one
+        */
+        DLLLOCAL void keep(ExceptionSink* xsink);
 
     private:
         QoreZipFile& zip;

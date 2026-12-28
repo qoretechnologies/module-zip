@@ -55,6 +55,7 @@ public class ZipFailedWriteTest inherits QUnit::Test {
         addTestCase("a password", \passwordTest());
         addTestCase("the end of an archive that is not complete", \incompleteEndTest());
         addTestCase("a full disk", \fullTest());
+        addTestCase("small entries on a full disk", \smallEntriesTest());
         addTestCase("a cancelled call", \cancelTest());
         addTestCase("a cancelled call with data", \cancelDataTest());
         addTestCase("the end of the file", \endTest());
@@ -270,6 +271,32 @@ public class ZipFailedWriteTest inherits QUnit::Test {
                     assertEq("3 3 ZIP-ERROR ZIP-ERROR 3 3 True\n", out, sprintf("%s %s %d", i.key, mode, size));
                 }
             }
+        }
+    }
+
+    #! the call that finds no room is the one that fails, although its entry fits into the buffer
+    smallEntriesTest() {
+        string dir = newDir();
+        writeData(dir + "/s.q", "%modern\n%requires zip\n%exec-class T\nclass T {\n    constructor() {\n"
+            "        ZipFile zip(ARGV[0], ARGV[1]);\n"
+            "        zip.add(\"old\", get_random_bytes(100000));\n"
+            "        if (ARGV[1] == \"a\") {\n            zip.close();\n"
+            "            zip = new ZipFile(ARGV[0], \"a\");\n        }\n"
+            "        setLimit(\"120000\");\n"
+            "        int good = 0;\n        try {\n            while (good < 100) {\n"
+            "                zip.add(\"small\" + good, get_random_bytes(1000));\n                ++good;\n"
+            "            }\n        } catch (hash<ExceptionInfo> ex) {\n            print(ex.err + \" \");\n        }\n"
+            "        # there is room again\n        setLimit(\"unlimited\");\n"
+            "        zip.add(\"last\", binary(\"1\"));\n        zip.close();\n"
+            "        zip = new ZipFile(ARGV[0]);\n"
+            "        printf(\"%y %d %d\\n\", good > 10 && good < 21, zip.count() - good,\n"
+            "            (select zip.verify(), $1.valid).size() - good);\n    }\n"
+            "    setLimit(string size) {\n"
+            "        if (system(\"prlimit --pid \" + getpid() + \" --fsize=\" + size + \":unlimited\")) {\n"
+            "            throw \"LIMIT-ERROR\", size;\n        }\n    }\n}\n");
+        foreach string mode in ("w", "a") {
+            assertEq("ZIP-ERROR True 2 2\n", backquote(sprintf("(trap '' XFSZ; qore %s/s.q %s/%s.zip %s) 2>&1", dir, dir,
+                mode, mode)), mode);
         }
     }
 

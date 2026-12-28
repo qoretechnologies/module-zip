@@ -279,6 +279,9 @@ int ZipFileWriter::writeAt(const char* data, size_t size, int64 offset) {
             continue;
         }
         if (rc <= 0) {
+            if (!rc) {
+                errno = EIO;
+            }
             return -1;
         }
         data += rc;
@@ -396,6 +399,14 @@ QoreZipFile::WriteGuard::WriteGuard(QoreZipFile& zip) : zip(zip) {
         pos.directory = mz_stream_tell(directory);
         mz_zip_get_number_entry(handle, &pos.entries);
     }
+}
+
+void QoreZipFile::WriteGuard::keep(ExceptionSink* xsink) {
+    if (!zip.in_memory && zip.file_writer.flush()) {
+        xsink->raiseErrnoException("ZIP-ERROR", errno, "failed to write to the archive");
+        return;
+    }
+    done = true;
 }
 
 void QoreZipFile::goBack(const ZipWritePosition& pos) {
@@ -1743,7 +1754,7 @@ void QoreZipFile::addUnlocked(const char* name, const BinaryNode* data, const Qo
     WriteGuard guard(*this);
     int32_t err = zip_write_data(writer, data, &file_info, xsink);
     if (err == MZ_OK) {
-        guard.keep();
+        guard.keep(xsink);
     } else if (!*xsink && !raiseMemory(xsink)) {
         xsink->raiseException("ZIP-ERROR", "failed to add entry '%s': error %d", name, err);
     }
@@ -1810,7 +1821,7 @@ void QoreZipFile::addFile(const char* name, const char* filepath, const QoreHash
     WriteGuard guard(*this);
     int32_t err = zip_add_opened(writer, fd.get(), st, name, filepath, file_info, counter, xsink);
     if (err == MZ_OK) {
-        guard.keep();
+        guard.keep(xsink);
     } else if (!*xsink && !raiseMemory(xsink)) {
         xsink->raiseException("ZIP-ERROR", "failed to add file '%s' as '%s': error %d", filepath, name, err);
     }
@@ -1850,7 +1861,7 @@ void QoreZipFile::addDirectory(const char* name, ExceptionSink* xsink) {
 
     err = mz_zip_writer_entry_close(writer);
     if (err >= 0) {
-        guard.keep();
+        guard.keep(xsink);
     } else if (!raiseMemory(xsink)) {
         xsink->raiseException("ZIP-ERROR", "failed to close directory entry '%s': error %d", name, err);
     }
@@ -2860,7 +2871,7 @@ void QoreZipFile::addSymlink(const char* name, const char* target, ExceptionSink
         err = close_err;
     }
     if (err >= 0) {
-        guard.keep();
+        guard.keep(xsink);
     } else if (!raiseMemory(xsink)) {
         xsink->raiseException("ZIP-ERROR", "failed to write symlink target for '%s': error %d", name, err);
     }
@@ -3356,7 +3367,7 @@ void QoreZipFile::addPath(const char* path, const char* root_path, const QoreHas
             return;
         }
     }
-    guard.keep();
+    guard.keep(xsink);
 }
 
 void QoreZipFile::extractEntry(const char* name, const char* destPath, ExceptionSink* xsink) {

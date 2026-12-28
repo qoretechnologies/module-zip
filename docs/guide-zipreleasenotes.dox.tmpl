@@ -24,7 +24,8 @@
       regular files; for a symbolic link, the policy of a sandboxed program is asked for the file that it leads to
     - an entry has exactly the size that the file has when it is opened, also if the file grows meanwhile
     - an archive is as it was before a call for writing that failed, also if the disk is full. Before, an entry with a
-      part of the content could stay in it
+      part of the content could stay in it. What a call adds is written to the file before it returns; the end of the
+      archive is written by @ref Qore::Zip::ZipFile::close(), which raises an exception if the disk has no room for it
     - a password is only used for the call that has it: directories and symbolic links that are added after an encrypted
       entry are not encrypted
     - the limits of a provider of the \c ZipDataProvider module hold for its actions that write archives, too
