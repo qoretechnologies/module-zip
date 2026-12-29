@@ -47,30 +47,40 @@ ZipOutputStream::~ZipOutputStream() {
     parent->deref(&xsink);
 }
 
+void ZipOutputStream::finish() {
+    parent->derefStream();
+    closed = true;
+}
+
 void ZipOutputStream::close(ExceptionSink* xsink) {
+    ZipStreamCall call(in_use, getName(), xsink);
+    if (!call) {
+        return;
+    }
     if (!closed) {
-        closed = true;
         // The stream is finished in any case, also if the entry cannot be added
-        ON_BLOCK_EXIT_OBJ(*parent, &QoreZipFile::derefStream);
+        ON_BLOCK_EXIT_OBJ(*this, &ZipOutputStream::finish);
         parent->add(entry_name.c_str(), *buffer, options, xsink);
     }
 }
 
 void ZipOutputStream::write(const void* ptr, int64 count, ExceptionSink* xsink) {
+    ZipStreamCall call(in_use, getName(), xsink);
+    if (!call) {
+        return;
+    }
     if (closed) {
         xsink->raiseException("ZIP-STREAM-ERROR", "stream is closed");
         return;
     }
     if (count > 0 && static_cast<uint64_t>(count) <= SIZE_MAX - buffer->size()
             && parent->checkMemory(buffer->size() + count, xsink)) {
-        closed = true;
-        parent->derefStream();
+        finish();
         return;
     }
     if (count > 0 && (static_cast<uint64_t>(count) > SIZE_MAX - buffer->size()
             || buffer->writeTo(buffer->size(), ptr, count))) {
-        closed = true;
-        parent->derefStream();
+        finish();
         xsink->raiseException("ZIP-STREAM-ERROR", "cannot buffer the entry");
     }
 }

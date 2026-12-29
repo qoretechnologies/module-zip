@@ -45,7 +45,8 @@ os.close();
 zip.close();
     @endcode
 
-    @note This class is not thread-safe. Concurrent access from multiple threads requires external synchronization.
+    @note An object of this class is used by one call at a time. A second call while one is running raises
+    \c STREAM-IN-USE-ERROR; the first call goes on.
     @note You must call close() when done writing to finalize the entry in the archive.
 
     @see ZipFile::openWrite()
@@ -71,6 +72,7 @@ ZipOutputStream::destructor() {
 
     @throw ZIP-STREAM-ERROR if an error occurs while writing
     @throw OUTPUT-STREAM-CLOSED-ERROR if the stream has already been closed
+    @throw STREAM-IN-USE-ERROR another call of this object is running
 
     @see close()
 */
@@ -82,6 +84,7 @@ nothing ZipOutputStream::write(binary data) [flags=NAMED_ARGS] {
 /** This method must be called when done writing to finalize the entry in the archive.
 
     @throw ZIP-ERROR if the entry cannot be added
+    @throw STREAM-IN-USE-ERROR another call of this object is running; the stream stays open
 
     @note Calling close() multiple times is safe; subsequent calls have no effect.
 */

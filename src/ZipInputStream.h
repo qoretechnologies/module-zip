@@ -28,13 +28,13 @@
 #define _QORE_ZIP_ZIPINPUTSTREAM_H
 
 #include "QoreZipFile.h"
+#include "ZipStreamCall.h"
 #include <qore/InputStream.h>
 
 #include <string>
 
 //! ZipInputStream - InputStream for reading a single entry from a ZIP archive
-/** @note This class is not thread-safe. Only one thread should access
-    an instance at a time.
+/** @note An instance can be used by one call at a time; read() and peek() refuse a second one while one is running.
 */
 class ZipInputStream : public InputStream {
 public:
@@ -82,6 +82,7 @@ private:
     bool counted = false;   //!< true if the stream is counted as active in the archive
     bool eof;               //!< true if the end of the entry was reached; the last byte can still be in peek_byte
     int peek_byte;          //!< buffered peek byte, -2 if none
+    std::atomic<bool> in_use{false};    //!< true while a call is running
 
     //! Reads from the entry with the lock of the archive
     /** The content is checked with its last bytes, so that these are given out only if it is right

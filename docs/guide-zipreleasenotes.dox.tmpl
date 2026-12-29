@@ -31,6 +31,8 @@
     - the limits of a provider of the \c ZipDataProvider module hold for its actions that write archives, too
     - all calls that read archives end when their thread is cancelled, also while they skip or copy entries
     - \c qzip has the option <tt>--limit</tt>
+    - a @ref Qore::Zip::ZipInputStream or @ref Qore::Zip::ZipOutputStream refuses a second call while one is running with
+      \c STREAM-IN-USE-ERROR
 
     @section zip_1_2 zip Module Version 1.2
     - all entries of an archive are checked before the first one is written: @ref Qore::Zip::ZipFile::extractAll()
