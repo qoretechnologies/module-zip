@@ -28,6 +28,7 @@
 #define _QORE_ZIP_ZIPOUTPUTSTREAM_H
 
 #include "zip-module.h"
+#include "ZipStreamCall.h"
 #include <qore/OutputStream.h>
 
 #include <string>
@@ -36,8 +37,7 @@
 class QoreZipFile;
 
 //! ZipOutputStream - OutputStream for writing a single entry to a ZIP archive
-/** @note This class is not thread-safe. Only one thread should access
-    an instance at a time.
+/** @note An instance can be used by one call at a time; write() and close() refuse a second one while one is running.
 */
 class ZipOutputStream : public OutputStream {
 public:
@@ -74,7 +74,12 @@ private:
     std::string entry_name;
     SimpleRefHolder<BinaryNode> buffer;
     QoreHashNode* options;
-    bool closed = false;
+    //! set at the end of close(); read without the mark by isClosed()
+    std::atomic<bool> closed{false};
+    std::atomic<bool> in_use{false};
+
+    //! Ends the stream's use of the archive
+    DLLLOCAL void finish();
 };
 
 #endif // _QORE_ZIP_ZIPOUTPUTSTREAM_H

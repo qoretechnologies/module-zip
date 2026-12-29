@@ -1,0 +1,268 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*
+    Qore zip module: tests of calls of a stream while another one runs
+    Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires Util
+%requires zip
+
+%exec-class StreamCallsTest
+
+#! Tests that a stream refuses a second call while one is running
+/** A call of a stream waits while another call works with the archive. stream-calls-fixture.c makes such a call of the
+    archive wait for the test. Without the fixture, the script compiles it and runs itself with it.
+*/
+public class StreamCallsTest inherits QUnit::Test {
+    private {
+        string root;
+        string gate;
+
+        const Size = 1000000;
+
+        #! In milliseconds: the calls end at once; the limit only makes the test fail instead of hanging
+        const Bound = 60000;
+    }
+
+    constructor() : Test("StreamCallsTest", "1.0") {
+        root = tmp_location() + "/zip-stream-" + get_random_string();
+        mkdir(root, 0700);
+        if (ENV.STREAM_CALLS_GATE) {
+            gate = ENV.STREAM_CALLS_GATE;
+            addTestCase("a second call of a stream that is read is refused", \readTest());
+            addTestCase("a second call of a stream that is written is refused", \writeTest());
+            addTestCase("a stream is not written while it is closed", \closeTest());
+            addTestCase("a stream can be deleted while it is written", \deleteTest());
+        } else {
+            addTestCase("calls while another one runs", \fixtureTest());
+        }
+        addTestCase("calls one after the other are accepted", \sequenceTest());
+        set_return_value(main());
+    }
+
+    globalTearDown() {
+        system("rm -rf " + root);
+    }
+
+    #! Runs this script with the fixture
+    fixtureTest() {
+        if (PlatformOS != "Linux" || backquote("command -v cc") == "") {
+            testSkip("the fixture needs Linux and a C compiler");
+        }
+        string dir = get_script_dir();
+        assertEq(0, system(sprintf("cc -std=c11 -Wall -Wextra -Werror -shared -fPIC %s/stream-calls-fixture.c "
+            "-o %s/fixture.so -ldl && mkfifo %s/in %s/out", dir, root, root, root)), "the fixture is built");
+        assertEq(0, system(sprintf("STREAM_CALLS_GATE=%s LD_PRELOAD=%s/fixture.so qore --enable-debug "
+            "%s/%s", root, root, dir, get_script_name())), "the tests with the fixture succeed");
+    }
+
+    #! Runs code while a call of the archive has its lock
+    /** @param call the call of the archive; it must read or write the file
+        @param run the code
+    */
+    private whileBusy(code call, code run) {
+        Counter done(1);
+        *hash<ExceptionInfo> error;
+        {
+            File f();
+            f.open2(gate + "/armed", O_CREAT | O_WRONLY);
+        }
+        background sub () {
+            on_exit done.dec();
+            try {
+                call();
+            } catch (hash<ExceptionInfo> ex) {
+                error = ex;
+            }
+        }();
+        pass("in", O_RDONLY);
+        {
+            # the call must end in any case
+            on_exit {
+                pass("out", O_WRONLY);
+                done.waitForZero();
+            }
+            run();
+        }
+        assertNothing(error.err, "the call of the archive succeeds");
+    }
+
+    #! Opens and closes one of the FIFOs
+    private pass(string name, int mode) {
+        File f();
+        f.open2(gate + "/" + name, mode);
+        if (mode == O_RDONLY) {
+            f.read(-1);
+        }
+        f.close();
+    }
+
+    #! Runs two calls in threads; returns when one of them has ended and the other one waits for the archive
+    /** @return a queue with the result of the first call, and later the one of the second
+    */
+    private static Queue race(code first, code second) {
+        Queue results();
+        foreach code call in (first, second) {
+            background sub (code call) {
+                try {
+                    call();
+                    results.push("OK");
+                } catch (hash<ExceptionInfo> ex) {
+                    results.push(ex.err);
+                }
+            }(call);
+        }
+        return results;
+    }
+
+    #! Returns the name of an archive with the entries "big" and "a"
+    private string archive() {
+        string path = sprintf("%s/%s.zip", root, get_random_string());
+        ZipFile zip(path, "w");
+        zip.add("big", get_random_bytes(Size), <ZipAddOptions>{"compression_method": ZIP_CM_STORE});
+        zip.add("a", binary("abcdef"));
+        zip.close();
+        return path;
+    }
+
+    readTest() {
+        ZipFile zip(archive(), "r");
+        ZipInputStream stream = zip.openRead("a");
+        Queue results;
+        string text = "another call of this ZipInputStream object is running";
+        whileBusy(sub () { zip.read("big"); }, sub () {
+            # objects that read from the stream do not use its methods
+            code call = sub () { (new StreamReader(stream)).readBinary(1); };
+            results = race(call, call);
+            assertEq("STREAM-IN-USE-ERROR", results.get(Bound));
+            assertThrows("STREAM-IN-USE-ERROR", text, \stream.read(), 1);
+            assertThrows("STREAM-IN-USE-ERROR", text, \stream.peek());
+        });
+        # the other call of the archive has moved its position; the stream is no longer in use
+        assertEq("ZIP-STREAM-ERROR", results.get(Bound));
+        assertThrows("ZIP-STREAM-ERROR", "another call has used the archive", \stream.read(), 1);
+        zip.close();
+    }
+
+    writeTest() {
+        string path = root + "/write.zip";
+        ZipFile zip(path, "w");
+        ZipOutputStream stream = zip.openWrite("a");
+        stream.write(binary("first"));
+        binary block = binary(strmul("012", 4000));
+        Queue results;
+        string text = "another call of this ZipOutputStream object is running";
+        whileBusy(sub () { zip.add("big", get_random_bytes(Size)); }, sub () {
+            code call = sub () {
+                TransformOutputStream out(stream, get_base64_encoder());
+                out.write(block);
+                out.close();
+            };
+            results = race(call, call);
+            assertEq("STREAM-IN-USE-ERROR", results.get(Bound));
+            assertThrows("STREAM-IN-USE-ERROR", text, \stream.write(), binary("x"));
+            assertThrows("STREAM-IN-USE-ERROR", text, \stream.close());
+        });
+        assertEq("OK", results.get(Bound));
+        stream.write(binary("last"));
+        stream.close();
+        assertThrows("OUTPUT-STREAM-CLOSED-ERROR", \stream.write(), binary("x"));
+        zip.close();
+        assertEq("first" + block.toBase64() + "last", (new ZipFile(path, "r")).readText("a"),
+            "nothing was added by the calls that were refused");
+    }
+
+    closeTest() {
+        string path = root + "/close.zip";
+        ZipFile zip(path, "w");
+        ZipOutputStream stream = zip.openWrite("a");
+        stream.write(binary("first"));
+        stream.unassignThread();
+        bool closed;
+        Queue results;
+        whileBusy(sub () { zip.add("big", get_random_bytes(Size)); }, sub () {
+            results = race(sub () {
+                stream.reassignThread();
+                on_exit stream.unassignThread();
+                stream.close();
+                closed = True;
+            }, sub () {
+                TransformOutputStream out(stream, get_base64_encoder());
+                out.write(binary("abc"));
+                out.close();
+            });
+            assertEq("STREAM-IN-USE-ERROR", results.get(Bound));
+        });
+        assertEq("OK", results.get(Bound));
+        stream.reassignThread();
+        if (!closed) {
+            stream.close();
+        }
+        zip.close();
+        assertEq(closed ? "first" : "firstYWJj", (new ZipFile(path, "r")).readText("a"));
+    }
+
+    deleteTest() {
+        string path = root + "/delete.zip";
+        ZipFile zip(path, "w");
+        ZipOutputStream stream = zip.openWrite("a");
+        Queue results;
+        whileBusy(sub () { zip.add("big", get_random_bytes(Size)); }, sub () {
+            code call = sub () {
+                (new TransformOutputStream(stream, get_base64_encoder())).write(binary(strmul("012", 4000)));
+            };
+            results = race(call, call);
+            assertEq("STREAM-IN-USE-ERROR", results.get(Bound));
+            delete stream;
+        });
+        assertEq("OK", results.get(Bound));
+        # the entry was not closed
+        zip.close();
+        assertEq(("big",), (map $1.name, (new ZipFile(path, "r")).entries()));
+    }
+
+    sequenceTest() {
+        ZipFile zip(archive(), "r");
+        ZipInputStream stream = zip.openRead("a");
+        assertEq(97, stream.peek());
+        assertEq(binary("ab"), stream.read(2));
+        assertEq(binary("cd"), (new StreamReader(stream)).readBinary(2));
+        assertEq(binary("ef"), stream.read(10));
+        assertNothing(stream.read(1));
+        assertEq(-1, stream.peek());
+        zip.close();
+        # a call that raises an exception gives the stream back, too
+        ZipFile out();
+        ZipOutputStream bad = out.openWrite("bad", <ZipAddOptions>{"compression_method": 77});
+        bad.write(binary("x"));
+        assertThrows("ZIP-ERROR", \bad.close());
+        bad.close();
+        assertThrows("OUTPUT-STREAM-CLOSED-ERROR", \bad.write(), binary("x"));
+        out.close();
+    }
+}

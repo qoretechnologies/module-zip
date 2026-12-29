@@ -137,6 +137,10 @@ int32_t ZipInputStream::readEntry(void* ptr, int64 limit, ExceptionSink* xsink) 
 }
 
 int64 ZipInputStream::read(void* ptr, int64 limit, ExceptionSink* xsink) {
+    ZipStreamCall call(in_use, getName(), xsink);
+    if (!call) {
+        return 0;
+    }
     char* buf = static_cast<char*>(ptr);
     int64 total_read = 0;
 
@@ -161,6 +165,10 @@ int64 ZipInputStream::read(void* ptr, int64 limit, ExceptionSink* xsink) {
 }
 
 int64 ZipInputStream::peek(ExceptionSink* xsink) {
+    ZipStreamCall call(in_use, getName(), xsink);
+    if (!call) {
+        return -2;
+    }
     // Return buffered peek byte if available
     if (peek_byte >= 0) {
         return peek_byte;

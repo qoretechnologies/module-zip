@@ -16,6 +16,9 @@
     @ref Qore::Zip::ZipInputStream "ZipInputStream" raises \c "ZIP-STREAM-ERROR" at the end of the entry, and an
     encrypted entry raises \c "ZIP-PASSWORD-ERROR", as damage cannot be told from a wrong password there:
 
+    A @ref Qore::Zip::ZipInputStream "ZipInputStream" or @ref Qore::Zip::ZipOutputStream "ZipOutputStream" raises
+    \c "STREAM-IN-USE-ERROR" if it is called while another call of the object is running; the first call goes on.
+
     An encrypted entry is not read without a password, also if it is empty. The error of a disk that is full is raised
     when the data is written or by @ref Qore::Zip::ZipFile::close() "ZipFile::close()", which writes the end of the
     archive. \c ZipFile::recompress() and \c ZipFile::replaceEntries() leave the archive as it is after any error.

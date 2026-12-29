@@ -56,6 +56,9 @@ zip.close();
     \c ZIP-STREAM-ERROR, while the other call is not affected. To read several entries at the same time, use a
     @ref ZipFile object for each of them.
 
+    @note An object of this class is used by one call at a time. A second call while one is running, for example by a
+    @ref Qore::StreamReader "StreamReader" in another thread, raises \c STREAM-IN-USE-ERROR; the first call goes on.
+
     @note A stream object can be used only in the thread that created it. Other threads can use the archive at the same
     time, but the stream loses its place then, as described above.
 
@@ -86,6 +89,7 @@ ZipInputStream::destructor() {
     since the stream was opened
     @throw ZIP-PASSWORD-ERROR the entry is encrypted, and the password is wrong or the data is damaged
     @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
+    @throw STREAM-IN-USE-ERROR another call of this object is running
 
     @see peek()
 */
@@ -100,6 +104,7 @@ ZipInputStream::destructor() {
     since the stream was opened
     @throw ZIP-PASSWORD-ERROR the entry is encrypted, and the password is wrong or the data is damaged
     @throw ZIP-LIMIT-ERROR a limit is reached; see @ref ziplimits
+    @throw STREAM-IN-USE-ERROR another call of this object is running
 
     @see read()
 */
