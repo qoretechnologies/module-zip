@@ -84,7 +84,7 @@ nothing ZipOutputStream::write(binary data) [flags=NAMED_ARGS] {
 /** This method must be called when done writing to finalize the entry in the archive.
 
     @throw ZIP-ERROR if the entry cannot be added
-    @throw STREAM-IN-USE-ERROR another call of this object is running; the stream stays open
+    @throw STREAM-IN-USE-ERROR another call of this object is running; if that is a write(), the stream stays open
 
     @note Calling close() multiple times is safe; subsequent calls have no effect.
 */
