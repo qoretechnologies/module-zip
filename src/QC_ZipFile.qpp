@@ -439,7 +439,8 @@ ZipFile::constructor(ZipLimits[QoreZipLimits] limits) [flags=NAMED_ARGS] {
 }
 
 //! Destroys the object and closes the archive if still open
-/**
+/** If the archive is still open for writing, its end is written as in @ref close(); call @ref close() explicitly so
+    that any error writing the end is raised directly to the caller.
 */
 ZipFile::destructor() {
     zf->close(xsink);
