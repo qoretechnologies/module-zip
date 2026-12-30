@@ -16,7 +16,7 @@ ZipFile zip("archive.zip", "w");
 zip.addText("readme.txt", "Hello, World!");
 zip.addFile("document.pdf", "/path/to/document.pdf");
 zip.addDirectory("images/");
-zip.addFile("images/logo.png", "/path/to/logo.png", {"compression_level": ZIP_COMPRESSION_BEST});
+zip.addFile("images/logo.png", "/path/to/logo.png", <ZipAddOptions>{"compression_level": ZIP_COMPRESSION_BEST});
 zip.close();
     @endcode
 
@@ -35,7 +35,7 @@ zip.close();
 
     @code{.py}
 ZipFile zip("archive.zip", "r");
-zip.extractAll("/destination/path", {"overwrite": True});
+zip.extractAll("/destination/path", <ZipExtractOptions>{"overwrite": True});
 zip.close();
     @endcode
 
@@ -43,6 +43,7 @@ zip.close();
 
     @code{.py}
 # Create an in-memory archive
+%requires json
 ZipFile zip();
 zip.addText("data.json", make_json({"key": "value"}));
 binary archive_data = zip.toData();
