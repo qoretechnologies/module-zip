@@ -39,8 +39,8 @@
     @code{.py}
 ZipFile zip("archive.zip", "w");
 ZipOutputStream os = zip.openWrite("large_file.bin");
-os.write(<binary_data_chunk_1>);
-os.write(<binary_data_chunk_2>);
+os.write(binary("first chunk"));
+os.write(binary("second chunk"));
 os.close();
 zip.close();
     @endcode
