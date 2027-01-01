@@ -49,6 +49,9 @@ public class StreamCallsTest inherits QUnit::Test {
 
         #! In milliseconds: the calls end at once; the limit only makes the test fail instead of hanging
         const Bound = 60000;
+
+        #! In seconds, for all the tests with the fixture: a call that hangs also keeps its process from ending
+        const ProcessBound = 300;
     }
 
     constructor() : Test("StreamCallsTest", "1.0") {
@@ -77,8 +80,8 @@ public class StreamCallsTest inherits QUnit::Test {
         # what stands before the script in the arguments of the process
         string qore = foldl $1 + " " + $2, (map "'" + replace($1, "'", "'\\''") + "'",
             QORE_ARGV[0..QORE_ARGV.size() - ARGV.size() - 2]);
-        assertEq(0, system(sprintf("STREAM_CALLS_GATE=%s LD_PRELOAD=%s/fixture.so %s %s/%s", root, root, qore, dir,
-            get_script_name())), "the tests with the fixture succeed");
+        assertEq(0, system(sprintf("timeout -s KILL %d env STREAM_CALLS_GATE=%s LD_PRELOAD=%s/fixture.so "
+            "%s %s/%s", ProcessBound, root, root, qore, dir, get_script_name())), "the tests with the fixture succeed");
     }
 
     #! Runs code while a call of the archive has its lock
@@ -110,7 +113,9 @@ public class StreamCallsTest inherits QUnit::Test {
             on_exit {
                 unlink(gate + "/armed");
                 go_on.write("x");
-                done.waitForZero();
+                if (done.waitForZero(Bound)) {
+                    throw "CALL-TIMEOUT-ERROR", "the call of the archive does not end";
+                }
             }
             # it raises an exception if the call does not come
             here.readBinary(1, Bound);
