@@ -28,6 +28,7 @@
 %modern
 %prepend-module-path "${SCRIPT_DIR}/../qlib"
 
+%requires FsUtil
 %requires QUnit
 %requires Util
 %requires zip
@@ -40,6 +41,7 @@
 */
 public class StreamCallsTest inherits QUnit::Test {
     private {
+        TmpDir tmp("zip-stream-");
         string root;
         string gate;
 
@@ -47,11 +49,13 @@ public class StreamCallsTest inherits QUnit::Test {
 
         #! In milliseconds: the calls end at once; the limit only makes the test fail instead of hanging
         const Bound = 60000;
+
+        #! In seconds, for all the tests with the fixture: a call that hangs also keeps its process from ending
+        const ProcessBound = 300;
     }
 
     constructor() : Test("StreamCallsTest", "1.0") {
-        root = tmp_location() + "/zip-stream-" + get_random_string();
-        mkdir(root, 0700);
+        root = tmp.path;
         if (ENV.STREAM_CALLS_GATE) {
             gate = ENV.STREAM_CALLS_GATE;
             addTestCase("a second call of a stream that is read is refused", \readTest());
@@ -65,11 +69,7 @@ public class StreamCallsTest inherits QUnit::Test {
         set_return_value(main());
     }
 
-    globalTearDown() {
-        system("rm -rf " + root);
-    }
-
-    #! Runs this script with the fixture
+    #! Runs this script with the fixture, by the interpreter and with the options that run this one
     fixtureTest() {
         if (PlatformOS != "Linux" || backquote("command -v cc") == "") {
             testSkip("the fixture needs Linux and a C compiler");
@@ -77,8 +77,11 @@ public class StreamCallsTest inherits QUnit::Test {
         string dir = get_script_dir();
         assertEq(0, system(sprintf("cc -std=c11 -Wall -Wextra -Werror -shared -fPIC %s/stream-calls-fixture.c "
             "-o %s/fixture.so -ldl && mkfifo %s/in %s/out", dir, root, root, root)), "the fixture is built");
-        assertEq(0, system(sprintf("STREAM_CALLS_GATE=%s LD_PRELOAD=%s/fixture.so qore --enable-debug "
-            "%s/%s", root, root, dir, get_script_name())), "the tests with the fixture succeed");
+        # what stands before the script in the arguments of the process
+        string qore = foldl $1 + " " + $2, (map "'" + replace($1, "'", "'\\''") + "'",
+            QORE_ARGV[0..QORE_ARGV.size() - ARGV.size() - 2]);
+        assertEq(0, system(sprintf("timeout -s KILL %d env STREAM_CALLS_GATE=%s LD_PRELOAD=%s/fixture.so "
+            "%s %s/%s", ProcessBound, root, root, qore, dir, get_script_name())), "the tests with the fixture succeed");
     }
 
     #! Runs code while a call of the archive has its lock
@@ -88,6 +91,11 @@ public class StreamCallsTest inherits QUnit::Test {
     private whileBusy(code call, code run) {
         Counter done(1);
         *hash<ExceptionInfo> error;
+        # both ends of each FIFO are open here, so no open waits for the other side
+        File here();
+        here.open2(gate + "/in", O_RDWR);
+        File go_on();
+        go_on.open2(gate + "/out", O_RDWR);
         {
             File f();
             f.open2(gate + "/armed", O_CREAT | O_WRONLY);
@@ -100,26 +108,20 @@ public class StreamCallsTest inherits QUnit::Test {
                 error = ex;
             }
         }();
-        pass("in", O_RDONLY);
         {
             # the call must end in any case
             on_exit {
-                pass("out", O_WRONLY);
-                done.waitForZero();
+                unlink(gate + "/armed");
+                go_on.write("x");
+                if (done.waitForZero(Bound)) {
+                    throw "CALL-TIMEOUT-ERROR", "the call of the archive does not end";
+                }
             }
+            # it raises an exception if the call does not come
+            here.readBinary(1, Bound);
             run();
         }
         assertNothing(error.err, "the call of the archive succeeds");
-    }
-
-    #! Opens and closes one of the FIFOs
-    private pass(string name, int mode) {
-        File f();
-        f.open2(gate + "/" + name, mode);
-        if (mode == O_RDONLY) {
-            f.read(-1);
-        }
-        f.close();
     }
 
     #! Runs two calls in threads; returns when one of them has ended and the other one waits for the archive

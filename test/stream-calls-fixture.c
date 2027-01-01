@@ -1,13 +1,15 @@
 /* Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT */
-/* Test interposer for StreamCalls.qtest: stops one call that reads an archive, fread(), or writes one, pwrite(), until
-   the test lets it go.
+/* Test interposer for StreamCalls.qtest: stops one call that reads an archive, fread(), or writes one, pwrite() or
+   pwrite64(), until the test lets it go.
 
-   The directory STREAM_CALLS_GATE has two FIFOs, "in" and "out". When it also has a file "armed", the next call removes
-   it, opens and closes "in", so that the test sees that it is there, and then waits until "out" was opened and closed.
+   The directory STREAM_CALLS_GATE has two FIFOs, "in" and "out", which the test has open.  When it also has a file
+   "armed", the next call removes it, writes a byte to "in", so that the test sees that it is there, and then waits for
+   a byte from "out".  Neither can wait for ever, as the wait has a limit.
 */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -17,6 +19,7 @@ static void gate(void) {
     char path[4096];
     char c;
     int fd;
+    struct pollfd pfd;
     if (!dir) {
         return;
     }
@@ -25,17 +28,19 @@ static void gate(void) {
         return;
     }
     snprintf(path, sizeof(path), "%s/in", dir);
-    fd = open(path, O_WRONLY);
-    if (fd >= 0) {
-        close(fd);
+    fd = open(path, O_WRONLY | O_NONBLOCK);
+    if (fd < 0 || write(fd, "x", 1) != 1) {
+        abort();
     }
+    close(fd);
     snprintf(path, sizeof(path), "%s/out", dir);
-    fd = open(path, O_RDONLY);
-    if (fd >= 0) {
-        while (read(fd, &c, 1) > 0) {
-        }
-        close(fd);
+    fd = open(path, O_RDONLY | O_NONBLOCK);
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    if (fd < 0 || poll(&pfd, 1, 60000) != 1 || read(fd, &c, 1) != 1) {
+        abort();
     }
+    close(fd);
 }
 
 size_t fread(void* ptr, size_t size, size_t n, FILE* file) {
@@ -50,3 +55,13 @@ ssize_t pwrite(int fd, const void* ptr, size_t size, off_t offset) {
     gate();
     return next(fd, ptr, size, offset);
 }
+
+#ifdef __GLIBC__
+/* the name of the same function in code that is compiled with _FILE_OFFSET_BITS=64 */
+ssize_t pwrite64(int fd, const void* ptr, size_t size, off64_t offset) {
+    ssize_t (*next)(int, const void*, size_t, off64_t)
+        = (ssize_t (*)(int, const void*, size_t, off64_t))dlsym(RTLD_NEXT, "pwrite64");
+    gate();
+    return next(fd, ptr, size, offset);
+}
+#endif
